@@ -1,4 +1,11 @@
-import { isMercadoPagoConfigured, mapMpStatusToPix, mpFetch } from '@/services/mercadopagoServer';
+import {
+  getMpOrder,
+  isMercadoPagoConfigured,
+  looksLikeMpOrderId,
+  mapMpStatusToPix,
+  mapOrderToPixCharge,
+  mpFetch,
+} from '@/services/mercadopagoServer';
 import { verifyMercadoPagoWebhookSignature } from '@/server/security';
 import {
   confirmPlanPaymentFromMp,
@@ -19,10 +26,28 @@ function alreadyProcessed(id: string): boolean {
   return false;
 }
 
+function topicOf(url: URL, body: any): string {
+  const raw =
+    url.searchParams.get('topic') ||
+    url.searchParams.get('type') ||
+    body?.type ||
+    body?.action ||
+    body?.topic ||
+    '';
+  return String(raw).toLowerCase();
+}
+
+function isSubscriptionMeta(meta: any, externalRef: string | null): boolean {
+  return (
+    String(meta?.purpose || '') === 'subscription' ||
+    String(meta?.business_id || '') === 'pecaja-platform' ||
+    String(externalRef || '').startsWith('plan_')
+  );
+}
+
 /**
- * Webhook Mercado Pago (topic=payment).
- * Exige x-signature válida (MP_WEBHOOK_SECRET) antes de qualquer processamento.
- * Assinatura de plano: confirma e libera acesso assim que o MP marca approved.
+ * Webhook Mercado Pago — topics `payment` (legado) e `order` / `orders` (Orders API).
+ * Exige x-signature válida (MP_WEBHOOK_SECRET).
  */
 export async function POST(request: Request) {
   try {
@@ -78,6 +103,59 @@ export async function POST(request: Request) {
       return Response.json({ ok: true, received: true });
     }
 
+    const topic = topicOf(url, body);
+    const asOrder =
+      topic.includes('order') || looksLikeMpOrderId(String(dataId));
+
+    if (asOrder) {
+      const order = await getMpOrder(String(dataId));
+      const mapped = mapOrderToPixCharge(order);
+      console.log('[mp webhook] order', mapped.id, mapped.rawStatus);
+
+      const meta = order?.metadata || {};
+      const externalRef = order?.external_reference ?? null;
+      const isSubscription = isSubscriptionMeta(meta, externalRef);
+
+      let planConfirmed = false;
+      if (isSubscription && mapped.status === 'paid') {
+        const applicationId =
+          String(meta.application_id || '').trim() || parsePlanApplicationId(externalRef);
+        const planRaw = meta.plan;
+        const plan = isMerchantPlan(planRaw) ? planRaw : null;
+        const confirmed = await confirmPlanPaymentFromMp({
+          mpPaymentId: mapped.id,
+          applicationId,
+          plan,
+          amount: mapped.amount,
+          method: 'pix',
+          externalReference: externalRef,
+          businessName: String(meta.business_name || '') || undefined,
+          paidAt: mapped.paidAt || new Date().toISOString(),
+        });
+        planConfirmed = !!confirmed.ok;
+        console.log(
+          '[mp webhook] subscription order',
+          mapped.id,
+          'app=',
+          applicationId,
+          'confirmed=',
+          planConfirmed,
+          confirmed.alreadyPaid ? '(already)' : ''
+        );
+      }
+
+      return Response.json({
+        ok: true,
+        orderId: mapped.id,
+        paymentId: mapped.transactionPaymentId || mapped.id,
+        status: mapped.rawStatus,
+        externalReference: externalRef,
+        purpose: isSubscription ? 'subscription' : String(meta.purpose || 'order'),
+        planConfirmed,
+        mpApi: 'orders',
+      });
+    }
+
     const payment = await mpFetch(`/v1/payments/${encodeURIComponent(String(dataId))}`, {
       method: 'GET',
     });
@@ -87,10 +165,7 @@ export async function POST(request: Request) {
     const meta = payment?.metadata || {};
     const purpose = String(meta.purpose || '');
     const externalRef = payment.external_reference ?? null;
-    const isSubscription =
-      purpose === 'subscription' ||
-      String(meta.business_id || '') === 'pecaja-platform' ||
-      String(externalRef || '').startsWith('plan_');
+    const isSubscription = isSubscriptionMeta(meta, externalRef);
 
     let planConfirmed = false;
     if (isSubscription && mapMpStatusToPix(payment.status) === 'paid') {
@@ -130,6 +205,7 @@ export async function POST(request: Request) {
       externalReference: externalRef,
       purpose: isSubscription ? 'subscription' : purpose || 'order',
       planConfirmed,
+      mpApi: 'payments',
     });
   } catch (err: any) {
     console.error('[payments/webhook]', err?.message || err);

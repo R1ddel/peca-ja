@@ -84,21 +84,232 @@ export function mapMpStatusToPix(
 ): 'pending' | 'awaiting_payment' | 'paid' | 'expired' | 'cancelled' | 'failed' {
   switch ((status ?? '').toLowerCase()) {
     case 'approved':
+    case 'processed':
       return 'paid';
     case 'pending':
     case 'in_process':
     case 'authorized':
+    case 'action_required':
+    case 'processing':
       return 'awaiting_payment';
     case 'cancelled':
+    case 'canceled':
       return 'cancelled';
     case 'rejected':
     case 'charged_back':
+    case 'failed':
       return 'failed';
     case 'expired':
       return 'expired';
     default:
       return 'pending';
   }
+}
+
+/**
+ * Orders API (Checkout Transparente novo).
+ * Default ON nesta branch. Desliga com MP_USE_ORDERS_API=0 (volta /v1/payments).
+ * Marketplace split 1:1 (application_fee) ainda não tem equivalente documentado → cai no Payments.
+ */
+export function useOrdersApi(): boolean {
+  const raw = (process.env.MP_USE_ORDERS_API || '1').trim().toLowerCase();
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false;
+  return true;
+}
+
+export function looksLikeMpOrderId(id: string): boolean {
+  return /^ORD/i.test(String(id || '').trim());
+}
+
+export type MpPixChargeResult = {
+  /** ID estável para o app (order id na Orders API; payment id no legado). */
+  id: string;
+  /** ID do pagamento interno da order (PAY…), quando houver. */
+  transactionPaymentId?: string;
+  status: ReturnType<typeof mapMpStatusToPix>;
+  copyPaste: string;
+  qrCodeBase64?: string;
+  amount: number;
+  expiresAt: string;
+  createdAt: string;
+  paidAt?: string;
+  rawStatus: string;
+  api: 'orders' | 'payments';
+  raw: unknown;
+};
+
+function moneyStr(amount: number): string {
+  return Number(amount).toFixed(2);
+}
+
+function firstOrderPayment(order: any): any | null {
+  const list = order?.transactions?.payments;
+  return Array.isArray(list) && list.length ? list[0] : null;
+}
+
+export function extractPixQrFromOrder(order: any): {
+  copyPaste: string;
+  qrCodeBase64?: string;
+} {
+  const pay = firstOrderPayment(order);
+  const method = pay?.payment_method || {};
+  const copyPaste = String(
+    method.qr_code ||
+      pay?.point_of_interaction?.transaction_data?.qr_code ||
+      ''
+  );
+  const qrCodeBase64 =
+    method.qr_code_base64 ||
+    pay?.point_of_interaction?.transaction_data?.qr_code_base64 ||
+    undefined;
+  return {
+    copyPaste,
+    qrCodeBase64: qrCodeBase64 ? String(qrCodeBase64) : undefined,
+  };
+}
+
+export function mapOrderToPixCharge(order: any): MpPixChargeResult {
+  const pay = firstOrderPayment(order);
+  const statusRaw = String(order?.status || pay?.status || '');
+  const status = mapMpStatusToPix(statusRaw);
+  const { copyPaste, qrCodeBase64 } = extractPixQrFromOrder(order);
+  const amount = Number(order?.total_amount ?? pay?.amount ?? 0);
+  const paid =
+    status === 'paid'
+      ? order?.updated_date || order?.date_approved || new Date().toISOString()
+      : undefined;
+  return {
+    id: String(order?.id || ''),
+    transactionPaymentId: pay?.id != null ? String(pay.id) : undefined,
+    status,
+    copyPaste,
+    qrCodeBase64,
+    amount,
+    expiresAt:
+      pay?.date_of_expiration ||
+      order?.expiration_time ||
+      new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    createdAt: order?.created_date || order?.date_created || new Date().toISOString(),
+    paidAt: paid,
+    rawStatus: statusRaw,
+    api: 'orders',
+    raw: order,
+  };
+}
+
+export type CreatePixOrderInput = {
+  amount: number;
+  description: string;
+  externalReference: string;
+  payerEmail: string;
+  payerFirstName: string;
+  idempotencyKey: string;
+  /** Metadata livre (quando a Orders API aceitar; senão fica só no nosso lado). */
+  metadata?: Record<string, unknown>;
+  /** Duração ISO-8601 do Pix (mín. ~30 min). Default P30M. */
+  expirationTime?: string;
+  accessToken?: string;
+};
+
+/** POST /v1/orders — Pix (Checkout Transparente / Orders API). */
+export async function createPixOrder(
+  input: CreatePixOrderInput
+): Promise<MpPixChargeResult> {
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount < 0.01) {
+    throw Object.assign(new Error('Valor Pix inválido.'), { status: 400 });
+  }
+  const amountStr = moneyStr(amount);
+  const body: Record<string, unknown> = {
+    type: 'online',
+    processing_mode: 'automatic',
+    total_amount: amountStr,
+    external_reference: String(input.externalReference).slice(0, 256),
+    description: String(input.description || 'Peça Já').slice(0, 230),
+    payer: {
+      email: input.payerEmail,
+      first_name: input.payerFirstName,
+    },
+    transactions: {
+      payments: [
+        {
+          amount: amountStr,
+          payment_method: {
+            id: 'pix',
+            type: 'bank_transfer',
+          },
+          expiration_time: input.expirationTime || 'PT30M',
+        },
+      ],
+    },
+  };
+  if (input.metadata && Object.keys(input.metadata).length) {
+    body.metadata = input.metadata;
+  }
+
+  const order = await mpFetch('/v1/orders', {
+    method: 'POST',
+    accessToken: input.accessToken,
+    headers: {
+      'X-Idempotency-Key': input.idempotencyKey,
+    },
+    body: JSON.stringify(body),
+  });
+
+  const charge = mapOrderToPixCharge(order);
+  if (!charge.copyPaste) {
+    throw Object.assign(new Error('Mercado Pago não retornou o QR Code Pix.'), {
+      status: 502,
+      body: order,
+    });
+  }
+  return charge;
+}
+
+export async function getMpOrder(orderId: string, accessToken?: string): Promise<any> {
+  return mpFetch(`/v1/orders/${encodeURIComponent(orderId)}`, {
+    method: 'GET',
+    accessToken,
+  });
+}
+
+/**
+ * Estorno de order (Orders API).
+ * POST /v1/orders/{id}/refund
+ */
+export async function refundMercadoPagoOrder(input: {
+  orderId: string;
+  amount?: number;
+  reason?: string;
+}): Promise<{
+  refundId: string;
+  status: string;
+  amount: number | null;
+}> {
+  if (!isMercadoPagoConfigured()) {
+    throw Object.assign(new Error('MP_ACCESS_TOKEN não configurado.'), {
+      status: 503,
+      body: { code: 'NO_TOKEN' },
+    });
+  }
+  const orderId = String(input.orderId || '').trim();
+  if (!orderId) {
+    throw Object.assign(new Error('orderId obrigatório.'), { status: 400 });
+  }
+  // Estorno integral. Parcial: documentar depois (shape Orders ainda varia).
+  const refund = await mpFetch(`/v1/orders/${encodeURIComponent(orderId)}/refund`, {
+    method: 'POST',
+    headers: {
+      'X-Idempotency-Key': `refund-ord-${orderId}-full`,
+    },
+    body: JSON.stringify({}),
+  });
+
+  return {
+    refundId: String(refund?.id ?? orderId),
+    status: String(refund?.status ?? 'unknown'),
+    amount: input.amount != null ? Number(input.amount) : null,
+  };
 }
 
 /**

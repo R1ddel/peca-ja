@@ -1,4 +1,11 @@
-import { isMercadoPagoConfigured, mapMpStatusToPix, mpFetch } from '@/services/mercadopagoServer';
+import {
+  getMpOrder,
+  isMercadoPagoConfigured,
+  looksLikeMpOrderId,
+  mapMpStatusToPix,
+  mapOrderToPixCharge,
+  mpFetch,
+} from '@/services/mercadopagoServer';
 import {
   confirmPlanPaymentFromMp,
   isMerchantPlan,
@@ -25,6 +32,14 @@ function resolvePaymentId(request: Request, routeParams?: Record<string, string>
   return null;
 }
 
+function isSubscriptionMeta(meta: any, externalRef: string | null): boolean {
+  return (
+    String(meta?.purpose || '') === 'subscription' ||
+    String(meta?.business_id || '') === 'pecaja-platform' ||
+    String(externalRef || '').startsWith('plan_')
+  );
+}
+
 export async function GET(request: Request, routeParams: Record<string, string> = {}) {
   try {
     if (!isMercadoPagoConfigured()) {
@@ -39,6 +54,52 @@ export async function GET(request: Request, routeParams: Record<string, string> 
       return Response.json({ ok: false, message: 'ID inválido.' }, { status: 400 });
     }
 
+    // Orders API (ORD…) ou tentativa em order quando o cliente polla id novo.
+    if (looksLikeMpOrderId(id)) {
+      const order = await getMpOrder(id);
+      const mapped = mapOrderToPixCharge(order);
+      const meta = order?.metadata || {};
+      const externalRef = order?.external_reference ?? null;
+      const isSubscription = isSubscriptionMeta(meta, externalRef);
+
+      if (isSubscription && mapped.status === 'paid') {
+        try {
+          await confirmPlanPaymentFromMp({
+            mpPaymentId: mapped.id,
+            applicationId:
+              String(meta.application_id || '').trim() || parsePlanApplicationId(externalRef),
+            plan: isMerchantPlan(meta.plan) ? meta.plan : null,
+            amount: mapped.amount,
+            method: 'pix',
+            externalReference: externalRef,
+            businessName: String(meta.business_name || '') || undefined,
+            paidAt: mapped.paidAt || new Date().toISOString(),
+          });
+        } catch (e: any) {
+          console.error('[payments/id] confirmPlanPayment order', e?.message || e);
+        }
+      }
+
+      return Response.json({
+        ok: true,
+        charge: {
+          id: mapped.id,
+          status: mapped.status,
+          copyPaste: mapped.copyPaste,
+          amount: mapped.amount,
+          expiresAt: mapped.expiresAt || null,
+          paidAt: mapped.paidAt,
+          mpPaymentId: mapped.id,
+          mpTransactionPaymentId: mapped.transactionPaymentId,
+          provider: 'mercadopago',
+          mpStatus: mapped.rawStatus,
+          mpApi: 'orders',
+          externalReference: externalRef,
+          purpose: isSubscription ? 'subscription' : 'order',
+        },
+      });
+    }
+
     const payment = await mpFetch(`/v1/payments/${encodeURIComponent(id)}`, {
       method: 'GET',
     });
@@ -47,12 +108,8 @@ export async function GET(request: Request, routeParams: Record<string, string> 
     const tx = payment?.point_of_interaction?.transaction_data ?? {};
     const meta = payment?.metadata || {};
     const externalRef = payment.external_reference ?? null;
-    const isSubscription =
-      String(meta.purpose || '') === 'subscription' ||
-      String(meta.business_id || '') === 'pecaja-platform' ||
-      String(externalRef || '').startsWith('plan_');
+    const isSubscription = isSubscriptionMeta(meta, externalRef);
 
-    // Polling do app também confirma a assinatura (além do webhook).
     if (isSubscription && status === 'paid') {
       try {
         await confirmPlanPaymentFromMp({
@@ -87,6 +144,7 @@ export async function GET(request: Request, routeParams: Record<string, string> 
         mpPaymentId: String(payment.id),
         provider: 'mercadopago',
         mpStatus: payment.status,
+        mpApi: 'payments',
         externalReference: externalRef,
         purpose: isSubscription ? 'subscription' : 'order',
       },
