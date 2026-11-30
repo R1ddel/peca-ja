@@ -23,6 +23,7 @@ Pix do Peça Já nesta branch usa **POST `/v1/orders`** (Checkout Transparente /
 ## O que já migrou
 
 - Criar Pix (pedido + assinatura) → Orders
+- Cartão real (pedido + assinatura) → Orders
 - Consulta `GET /api/payments/:id` → `ORD…` via `/v1/orders/{id}`
 - Webhook topic `order` / `orders`
 - Estorno de id `ORD…` → `/v1/orders/{id}/refund`
@@ -30,7 +31,6 @@ Pix do Peça Já nesta branch usa **POST `/v1/orders`** (Checkout Transparente /
 ## Ainda no Payments (de propósito)
 
 - **Marketplace split 1:1** (`application_fee` + OAuth loja) — Orders ainda sem equivalente documentado
-- **Cartão** — próximo passo nesta branch
 - **Payouts** Pix-out — outro produto (`/v1/payouts`), independente
 
 ## Fallback

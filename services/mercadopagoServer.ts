@@ -211,6 +211,72 @@ export type CreatePixOrderInput = {
   accessToken?: string;
 };
 
+export type CreateCardOrderInput = {
+  amount: number;
+  description: string;
+  externalReference: string;
+  payerEmail: string;
+  payerFirstName?: string;
+  idempotencyKey: string;
+  /** Token do cartão (MercadoPago.js / card_id+cvv). */
+  cardToken: string;
+  paymentMethodId: string;
+  /** credit_card | debit_card */
+  paymentType: 'credit_card' | 'debit_card';
+  installments?: number;
+  metadata?: Record<string, unknown>;
+  accessToken?: string;
+};
+
+/** POST /v1/orders — cartão (Checkout Transparente / Orders API). */
+export async function createCardOrder(
+  input: CreateCardOrderInput
+): Promise<MpPixChargeResult> {
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount < 0.01) {
+    throw Object.assign(new Error('Valor do cartão inválido.'), { status: 400 });
+  }
+  const amountStr = moneyStr(amount);
+  const body: Record<string, unknown> = {
+    type: 'online',
+    processing_mode: 'automatic',
+    total_amount: amountStr,
+    external_reference: String(input.externalReference).slice(0, 256),
+    description: String(input.description || 'Peça Já').slice(0, 230),
+    payer: {
+      email: input.payerEmail,
+      ...(input.payerFirstName ? { first_name: input.payerFirstName } : {}),
+    },
+    transactions: {
+      payments: [
+        {
+          amount: amountStr,
+          payment_method: {
+            id: String(input.paymentMethodId || 'visa').toLowerCase(),
+            type: input.paymentType,
+            token: input.cardToken,
+            installments: Math.max(1, Number(input.installments) || 1),
+          },
+        },
+      ],
+    },
+  };
+  if (input.metadata && Object.keys(input.metadata).length) {
+    body.metadata = input.metadata;
+  }
+
+  const order = await mpFetch('/v1/orders', {
+    method: 'POST',
+    accessToken: input.accessToken,
+    headers: {
+      'X-Idempotency-Key': input.idempotencyKey,
+    },
+    body: JSON.stringify(body),
+  });
+
+  return mapOrderToPixCharge(order);
+}
+
 /** POST /v1/orders — Pix (Checkout Transparente / Orders API). */
 export async function createPixOrder(
   input: CreatePixOrderInput
