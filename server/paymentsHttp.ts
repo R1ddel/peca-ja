@@ -5,7 +5,7 @@
 import { POST as postPix } from '@/app/api/payments/pix+api';
 import { GET as getPayment } from '@/app/api/payments/[id]+api';
 import { POST as postWithdraw } from '@/app/api/payments/withdraw+api';
-import { POST as postWebhook } from '@/app/api/payments/webhook+api';
+import { GET as getWebhook, POST as postWebhook } from '@/app/api/payments/webhook+api';
 import { POST as postCardCharge } from '@/app/api/payments/card/charge+api';
 import { POST as postCardSave } from '@/app/api/payments/card/save+api';
 import { POST as postRefund } from '@/app/api/payments/refund+api';
@@ -65,6 +65,10 @@ export async function handlePaymentsRequest(request: Request): Promise<Response 
 
   if (path === '/api/payments/webhook' && method === 'POST') {
     return postWebhook(request);
+  }
+
+  if (path === '/api/payments/webhook' && method === 'GET') {
+    return getWebhook();
   }
 
   if (path === '/api/payments/plan-status' && method === 'POST') {
