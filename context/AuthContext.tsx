@@ -27,21 +27,25 @@ import { normalizeEmail } from '@/utils/authEmail';
 import { AlertHost } from '@/components/AlertHost';
 import '@/utils/alert/showAlert';
 
-type AuthResult = { success: boolean; error?: string };
+type AuthResult = { success: boolean; error?: string; cloud?: boolean };
+type AuthOptions = { requireCloud?: boolean };
 
 interface AuthContextType {
   user: User | null;
   isLoading: boolean;
   /** true quando login/registro passou pela API da plataforma. */
   cloudAuth: boolean;
-  login: (email: string, password: string) => Promise<AuthResult>;
-  register: (data: {
-    name: string;
-    email: string;
-    phone: string;
-    password: string;
-    address: string;
-  }) => Promise<AuthResult>;
+  login: (email: string, password: string, opts?: AuthOptions) => Promise<AuthResult>;
+  register: (
+    data: {
+      name: string;
+      email: string;
+      phone: string;
+      password: string;
+      address: string;
+    },
+    opts?: AuthOptions
+  ) => Promise<AuthResult>;
   resetPassword: (
     email: string,
     newPassword: string,
@@ -175,7 +179,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return null;
   }
 
-  const login = useCallback(async (email: string, password: string) => {
+  const login = useCallback(async (email: string, password: string, opts?: AuthOptions) => {
     const trimmed = normalizeEmail(email);
     if (!trimmed.includes('@')) {
       return { success: false, error: 'Informe um e-mail válido.' };
@@ -184,6 +188,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { success: false, error: 'Informe a senha.' };
     }
 
+    const requireCloud = Boolean(opts?.requireCloud);
     const remote = await platformLogin(trimmed, password);
     const remoteUser = remote ? asPlatformUser(remote) : null;
     const remoteToken = remote ? asPlatformToken(remote) : null;
@@ -191,7 +196,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (remoteUser && remoteToken) {
       await mirrorPasswordLocally(remoteUser, password);
       await persistSession(remoteUser, { cloud: true, token: remoteToken });
-      return { success: true };
+      return { success: true, cloud: true };
     }
 
     const localLogin = await verifyLocalLogin(trimmed, password);
@@ -199,24 +204,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const migrated = await tryMigrateLocalToCloud(trimmed, password, localLogin.user);
       if (migrated) {
         await persistSession(migrated.user, { cloud: true, token: migrated.token });
-        return { success: true };
+        return { success: true, cloud: true };
+      }
+      if (requireCloud) {
+        return {
+          success: false,
+          error:
+            remote?.message ||
+            'Não deu para entrar na nuvem com essa senha. Use a senha da conta Peça Já ou toque em Recuperar senha.',
+        };
       }
       await persistSession(localLogin.user, { cloud: false });
-      return { success: true };
+      return { success: true, cloud: false };
+    }
+
+    if (requireCloud) {
+      return {
+        success: false,
+        error:
+          remote?.message ||
+          'Não foi possível entrar na nuvem. Confira e-mail/senha ou recupere a senha.',
+      };
     }
 
     return { success: false, error: 'E-mail ou senha inválidos.' };
   }, []);
 
   const register = useCallback(
-    async (data: {
-      name: string;
-      email: string;
-      phone: string;
-      password: string;
-      address: string;
-    }) => {
+    async (
+      data: {
+        name: string;
+        email: string;
+        phone: string;
+        password: string;
+        address: string;
+      },
+      opts?: AuthOptions
+    ) => {
       const email = normalizeEmail(data.email);
+      const requireCloud = Boolean(opts?.requireCloud);
       const remote = await platformRegister({ ...data, email });
       const remoteUser = remote ? asPlatformUser(remote) : null;
       const remoteToken = remote ? asPlatformToken(remote) : null;
@@ -224,13 +250,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (remoteUser && remoteToken) {
         await mirrorPasswordLocally(remoteUser, data.password);
         await persistSession(remoteUser, { cloud: true, token: remoteToken });
-        return { success: true };
+        return { success: true, cloud: true };
       }
 
       if (remote && !remote.ok && (remote.code === 'EXISTS' || remote.code === 'AUTH')) {
         return {
           success: false,
           error: 'Não foi possível concluir o cadastro. Tente entrar ou recuperar a senha.',
+        };
+      }
+
+      if (requireCloud) {
+        return {
+          success: false,
+          error:
+            remote?.message ||
+            'A nuvem não respondeu. Tente de novo em instantes — Pix precisa da conta online.',
         };
       }
 
@@ -252,7 +287,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       });
       const { password: _, ...userData } = local;
       await persistSession(userData, { cloud: false });
-      return { success: true };
+      return { success: true, cloud: false };
     },
     []
   );

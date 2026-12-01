@@ -701,22 +701,12 @@ export default function CheckoutScreen() {
       return;
     }
     if (!user) {
-      Alert.alert('Login necessário', 'Entre na conta para finalizar o pedido.', [
-        { text: 'Cancelar', style: 'cancel' },
-        { text: 'Entrar', onPress: () => router.push(loginHref('/checkout') as any) },
-      ]);
+      router.push(loginHref('/checkout') as any);
       return;
     }
     const platformToken = await getPlatformToken();
     if (!platformToken || !cloudAuth) {
-      Alert.alert(
-        'Entre de novo',
-        'Para Pix/cartão com confirmação automática, faça login na nuvem (Perfil → Entrar). Depois volte ao checkout.',
-        [
-          { text: 'Cancelar', style: 'cancel' },
-          { text: 'Entrar', onPress: () => router.push(loginHref('/checkout') as any) },
-        ]
-      );
+      router.push(loginHref('/checkout', user.email) as any);
       return;
     }
     if (business && !business.isOpen) {
@@ -892,6 +882,22 @@ export default function CheckoutScreen() {
   return (
     <MobileShell style={styles.screen}>
       <BackHeader title="Finalizar pedido" subtitle="Revise endereço e pagamento" variant="brand" />
+      {user && !cloudAuth ? (
+        <TouchableOpacity
+          style={styles.cloudBanner}
+          onPress={() => router.push(loginHref('/checkout', user.email) as any)}
+          activeOpacity={0.9}
+        >
+          <Ionicons name="cloud-offline-outline" size={20} color="#B45309" />
+          <View style={{ flex: 1 }}>
+            <Text style={styles.cloudBannerTitle}>Conta só neste aparelho</Text>
+            <Text style={styles.cloudBannerText}>
+              Toque para entrar na nuvem — sem isso o Pix não gera QR.
+            </Text>
+          </View>
+          <Text style={styles.cloudBannerCta}>Entrar</Text>
+        </TouchableOpacity>
+      ) : null}
       <View style={styles.container}>
         <ScrollView contentContainerStyle={styles.content}>
           <View style={styles.section}>
@@ -1329,6 +1335,36 @@ const styles = StyleSheet.create({
     fontSize: theme.fontSize.lg,
     fontWeight: theme.fontWeight.bold,
     color: theme.colors.text,
+  },
+  cloudBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: theme.spacing.md,
+    marginTop: theme.spacing.sm,
+    marginBottom: theme.spacing.xs,
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+  },
+  cloudBannerTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#92400E',
+  },
+  cloudBannerText: {
+    fontSize: 12,
+    color: '#78350F',
+    lineHeight: 16,
+    marginTop: 2,
+  },
+  cloudBannerCta: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: theme.colors.primaryDark,
   },
   gpsBanner: {
     flexDirection: 'row',

@@ -31,13 +31,17 @@ type Props = {
 };
 
 export function CustomerAuthForm({ initialMode = 'login' }: Props) {
-  const { returnTo } = useLocalSearchParams<{ returnTo?: string }>();
+  const { returnTo, email: emailParam } = useLocalSearchParams<{
+    returnTo?: string;
+    email?: string;
+  }>();
   const { login, register, requestPasswordReset, resetPassword } = useAuth();
   const returnPath = sanitizeAuthReturnTo(returnTo);
+  const needsCloud = returnPath === '/checkout';
   const returnHint = useMemo(() => {
     if (!returnPath) return null;
     if (returnPath === '/checkout') {
-      return 'Depois de entrar você volta ao checkout com o carrinho salvo.';
+      return 'Pix e cartão precisam da conta na nuvem. Entre com e-mail e senha — o carrinho continua salvo.';
     }
     return 'Depois de entrar você volta para onde estava.';
   }, [returnPath]);
@@ -59,23 +63,32 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
 
   useEffect(() => {
     void (async () => {
+      const fromQuery =
+        typeof emailParam === 'string' && emailParam.includes('@')
+          ? normalizeEmail(emailParam)
+          : '';
       if (initialMode === 'register') {
         await clearSavedLogin('customer');
-        setEmail('');
+        setEmail(fromQuery);
         setPassword('');
         setSaveCredentials(false);
       } else if (initialMode === 'login') {
-        const saved = await getSavedLogin('customer');
-        if (saved?.email) {
-          setEmail(saved.email);
+        if (fromQuery) {
+          setEmail(fromQuery);
           setSaveCredentials(true);
+        } else {
+          const saved = await getSavedLogin('customer');
+          if (saved?.email) {
+            setEmail(saved.email);
+            setSaveCredentials(true);
+          }
         }
         setPassword('');
       }
       const h = await platformHealth();
       setApiOnline(h.online);
     })();
-  }, [initialMode]);
+  }, [initialMode, emailParam]);
 
   const switchMode = useCallback((next: AuthMode) => {
     setMode(next);
@@ -115,10 +128,15 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
     setLoading(true);
     setError('');
     setInfo('');
-    const result = await login(em, password);
+    const requireCloud = needsCloud || apiOnline === true;
+    const result = await login(em, password, { requireCloud });
     setLoading(false);
     if (!result.success) {
       setError(result.error ?? 'Não foi possível entrar.');
+      return;
+    }
+    if (requireCloud && result.cloud === false) {
+      setError('Login ficou só neste aparelho. Pix precisa da nuvem — tente de novo ou recupere a senha.');
       return;
     }
     await persistEmail(em);
@@ -142,16 +160,24 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
     setLoading(true);
     setError('');
     setInfo('');
-    const result = await register({
-      name: name.trim(),
-      email: em,
-      phone: phone.trim(),
-      password,
-      address: address.trim(),
-    });
+    const requireCloud = needsCloud || apiOnline === true;
+    const result = await register(
+      {
+        name: name.trim(),
+        email: em,
+        phone: phone.trim(),
+        password,
+        address: address.trim(),
+      },
+      { requireCloud }
+    );
     setLoading(false);
     if (!result.success) {
       setError(result.error ?? 'Não foi possível criar a conta.');
+      return;
+    }
+    if (requireCloud && result.cloud === false) {
+      setError('Conta criada só neste aparelho. Pix precisa da nuvem — tente cadastrar de novo.');
       return;
     }
     await persistEmail(em);
