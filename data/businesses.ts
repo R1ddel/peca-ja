@@ -580,12 +580,14 @@ let seedBusinessesCache: Business[] = [];
 export function getSeedBusinesses(): Business[] {
   const token = getDemoTokenCity();
   const city = getActiveCatalogCityName() || '';
-  const key = `${token}::${city}::op`;
+  const shops = getSeedShops();
+  const testFlag = shops.length >= 29 ? `t29-${shops.length}` : 'off';
+  const key = `${token}::${city}::${testFlag}`;
   if (key === seedBusinessesCacheKey && seedBusinessesCache.length > 0) {
     return seedBusinessesCache;
   }
   seedBusinessesCacheKey = key;
-  seedBusinessesCache = buildBusinessesFromShops(getSeedShops(), token);
+  seedBusinessesCache = buildBusinessesFromShops(shops, token);
   return seedBusinessesCache;
 }
 
@@ -990,7 +992,12 @@ export function getPartnerBusinesses(): Business[] {
 
 /** Catálogo do cliente: só lojas da cidade em que ele está. */
 export function getAllBusinesses(viewerCity?: string | null): Business[] {
-  const city = (viewerCity || getActiveDemoLocation()?.city || '').trim();
+  const city = (
+    viewerCity ||
+    getActiveDemoLocation()?.city ||
+    getActiveCatalogCityName() ||
+    ''
+  ).trim();
   const byId = new Map<string, Business>();
   if (!city || city.toLowerCase() === 'sua cidade') return [];
   for (const b of getSeedBusinesses()) {

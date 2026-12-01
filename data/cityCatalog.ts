@@ -144,8 +144,29 @@ function buildCapaoExclusiveCatalog(): MucugeShop[] {
   return [...curated, ...extras];
 }
 
-/** Pack da cidade demo (só __DEV__). Produção: lista vazia — só parceiros reais. */
+/**
+ * Catálogo local de teste (29 lojas). Arquivo gitignored: data/testCatalog29.ts
+ * Liga com TEST_CATALOG_29_ENABLE no arquivo gerado e/ou EXPO_PUBLIC_TEST_CATALOG_29=1
+ */
+function getTestCatalog29(): MucugeShop[] | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('./testCatalog29') as {
+      TEST_CATALOG_29_ENABLE?: boolean;
+      TEST_SHOPS_29?: MucugeShop[];
+    };
+    const envOn = (process.env.EXPO_PUBLIC_TEST_CATALOG_29 || '').trim() === '1';
+    if (!mod.TEST_CATALOG_29_ENABLE && !envOn) return null;
+    return mod.TEST_SHOPS_29?.length ? mod.TEST_SHOPS_29 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Pack da cidade demo (só __DEV__ / flags). Produção real: lista vazia. */
 export function getShopsForActiveCity(): MucugeShop[] {
+  const testPack = getTestCatalog29();
+  if (testPack) return testPack;
   if (!isDemoCityAllowed()) return [];
   const id = getDemoLocationIdSync();
   if (id === 'vale-do-capao') return buildCapaoExclusiveCatalog();
@@ -154,6 +175,7 @@ export function getShopsForActiveCity(): MucugeShop[] {
 }
 
 export function getActiveCatalogCityName(): string {
+  if (getTestCatalog29()) return 'Mucugê';
   return getActiveDemoLocation()?.city ?? 'sua cidade';
 }
 
