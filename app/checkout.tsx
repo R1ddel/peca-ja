@@ -74,12 +74,13 @@ import { getClosedBannerText } from '@/utils/businessHours';
 import { loginHref } from '@/utils/authReturnTo';
 import { offersForCheckout } from '@/utils/paymentMethods';
 import { useMerchantShopRevision } from '@/hooks/useMerchantShopRevision';
+import { getPlatformToken } from '@/services/platformSession';
 
 export default function CheckoutScreen() {
   const rootNavigationState = useRootNavigationState();
   const navigationReady = Boolean(rootNavigationState?.key);
   const { items, subtotal, businessId, clearCart } = useCart();
-  const { user } = useAuth();
+  const { user, cloudAuth } = useAuth();
   const { createOrder } = useOrders();
   const [address, setAddress] = useState(user?.address ?? '');
   const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>([]);
@@ -704,6 +705,18 @@ export default function CheckoutScreen() {
         { text: 'Cancelar', style: 'cancel' },
         { text: 'Entrar', onPress: () => router.push(loginHref('/checkout') as any) },
       ]);
+      return;
+    }
+    const platformToken = await getPlatformToken();
+    if (!platformToken || !cloudAuth) {
+      Alert.alert(
+        'Entre de novo',
+        'Para Pix/cartão com confirmação automática, faça login na nuvem (Perfil → Entrar). Depois volte ao checkout.',
+        [
+          { text: 'Cancelar', style: 'cancel' },
+          { text: 'Entrar', onPress: () => router.push(loginHref('/checkout') as any) },
+        ]
+      );
       return;
     }
     if (business && !business.isOpen) {

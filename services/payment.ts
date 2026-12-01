@@ -541,6 +541,13 @@ async function createLivePixCharge(input: CreatePixChargeInput): Promise<PixChar
       );
     }
 
+    if (hit.status === 401 || data?.code === 'AUTH') {
+      throw new PaymentError(
+        'Faça login de novo (Perfil → Entrar) para pagar com Pix. A sessão precisa estar na nuvem.',
+        'AUTH'
+      );
+    }
+
     if (!hit.okHttp || !data?.ok || !data?.charge?.copyPaste) {
       throw new PaymentError(
         data?.message || 'Mercado Pago recusou a cobrança Pix.',
