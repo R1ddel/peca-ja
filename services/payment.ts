@@ -96,7 +96,7 @@ export type PixCharge = {
 };
 
 export class PaymentError extends Error {
-  code: 'NETWORK' | 'GATEWAY' | 'EXPIRED' | 'UNKNOWN';
+  code: 'NETWORK' | 'GATEWAY' | 'EXPIRED' | 'AUTH' | 'UNKNOWN';
 
   constructor(message: string, code: PaymentError['code'] = 'UNKNOWN') {
     super(message);
