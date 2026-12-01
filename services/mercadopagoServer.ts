@@ -68,8 +68,25 @@ export async function mpFetch(
   }
 
   if (!res.ok) {
+    const details = Array.isArray(body?.errors)
+      ? body.errors
+          .map((e: any) => {
+            const d = Array.isArray(e?.details) ? e.details.filter(Boolean).join(', ') : '';
+            return [e?.code, e?.message, d].filter(Boolean).join(': ');
+          })
+          .filter(Boolean)
+          .join(' | ')
+      : '';
+    const cause0 =
+      Array.isArray(body?.cause) && body.cause[0]
+        ? body.cause[0].description || body.cause[0].code
+        : '';
     const err: any = new Error(
-      body?.message || body?.error || `Mercado Pago HTTP ${res.status}`
+      details ||
+        cause0 ||
+        body?.message ||
+        body?.error ||
+        `Mercado Pago HTTP ${res.status}`
     );
     err.status = res.status;
     err.body = body;
@@ -237,15 +254,17 @@ export async function createCardOrder(
     throw Object.assign(new Error('Valor do cartão inválido.'), { status: 400 });
   }
   const amountStr = moneyStr(amount);
+  // Payload estrito (Orders): sem description/metadata — unsupported_properties.
   const body: Record<string, unknown> = {
     type: 'online',
     processing_mode: 'automatic',
     total_amount: amountStr,
     external_reference: String(input.externalReference).slice(0, 256),
-    description: String(input.description || 'Peça Já').slice(0, 230),
     payer: {
-      email: input.payerEmail,
-      ...(input.payerFirstName ? { first_name: input.payerFirstName } : {}),
+      email: String(input.payerEmail || '').trim().toLowerCase(),
+      ...(input.payerFirstName
+        ? { first_name: String(input.payerFirstName).trim().slice(0, 60) }
+        : {}),
     },
     transactions: {
       payments: [
@@ -261,9 +280,6 @@ export async function createCardOrder(
       ],
     },
   };
-  if (input.metadata && Object.keys(input.metadata).length) {
-    body.metadata = input.metadata;
-  }
 
   const order = await mpFetch('/v1/orders', {
     method: 'POST',
@@ -286,32 +302,31 @@ export async function createPixOrder(
     throw Object.assign(new Error('Valor Pix inválido.'), { status: 400 });
   }
   const amountStr = moneyStr(amount);
+  // Payload estrito: Orders rejeita description/metadata/etc com unsupported_properties.
+  const payment: Record<string, unknown> = {
+    amount: amountStr,
+    payment_method: {
+      id: 'pix',
+      type: 'bank_transfer',
+    },
+  };
+  const exp = (input.expirationTime || '').trim();
+  // Mínimo documentado: 30 min. Evita PT30M border-line → usa 1h.
+  if (exp) payment.expiration_time = exp;
+  else payment.expiration_time = 'PT1H';
+
   const body: Record<string, unknown> = {
     type: 'online',
     processing_mode: 'automatic',
     total_amount: amountStr,
     external_reference: String(input.externalReference).slice(0, 256),
-    description: String(input.description || 'Peça Já').slice(0, 230),
     payer: {
-      email: input.payerEmail,
-      first_name: input.payerFirstName,
+      email: String(input.payerEmail || '').trim().toLowerCase(),
     },
     transactions: {
-      payments: [
-        {
-          amount: amountStr,
-          payment_method: {
-            id: 'pix',
-            type: 'bank_transfer',
-          },
-          expiration_time: input.expirationTime || 'PT30M',
-        },
-      ],
+      payments: [payment],
     },
   };
-  if (input.metadata && Object.keys(input.metadata).length) {
-    body.metadata = input.metadata;
-  }
 
   const order = await mpFetch('/v1/orders', {
     method: 'POST',

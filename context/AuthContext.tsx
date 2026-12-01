@@ -9,6 +9,7 @@ import {
   platformUpdateProfile,
   platformLogout,
   platformMe,
+  platformHealth,
   asPlatformUser,
   asPlatformToken,
 } from '@/services/platformClient';
@@ -188,7 +189,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { success: false, error: 'Informe a senha.' };
     }
 
-    const requireCloud = Boolean(opts?.requireCloud);
+    // Com API no ar, login sempre grava na nuvem — evita “Conta neste aparelho” no Pix.
+    const health = opts?.requireCloud ? { online: true } : await platformHealth();
+    const requireCloud = Boolean(opts?.requireCloud) || health.online;
     const remote = await platformLogin(trimmed, password);
     const remoteUser = remote ? asPlatformUser(remote) : null;
     const remoteToken = remote ? asPlatformToken(remote) : null;
@@ -242,7 +245,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       opts?: AuthOptions
     ) => {
       const email = normalizeEmail(data.email);
-      const requireCloud = Boolean(opts?.requireCloud);
+      const health = opts?.requireCloud ? { online: true } : await platformHealth();
+      const requireCloud = Boolean(opts?.requireCloud) || health.online;
       const remote = await platformRegister({ ...data, email });
       const remoteUser = remote ? asPlatformUser(remote) : null;
       const remoteToken = remote ? asPlatformToken(remote) : null;

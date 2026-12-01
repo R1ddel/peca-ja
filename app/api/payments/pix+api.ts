@@ -148,27 +148,38 @@ export async function POST(request: Request) {
       let paidAt: string | undefined;
       let api: 'orders' | 'payments' = 'payments';
 
+      let usedOrders = false;
       if (useOrdersApi()) {
-        const charge = await createPixOrder({
-          amount: chargeAmount,
-          description: `Peça Já · Assinatura ${body.businessName}`.slice(0, 230),
-          externalReference: body.orderDraftId,
-          payerEmail: email,
-          payerFirstName: firstName,
-          idempotencyKey,
-          metadata: planMeta,
-        });
-        mpId = charge.id;
-        status = charge.status;
-        copyPaste = charge.copyPaste;
-        qrCodeUrl = charge.qrCodeBase64
-          ? `data:image/png;base64,${charge.qrCodeBase64}`
-          : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(copyPaste)}`;
-        expiresAt = charge.expiresAt;
-        createdAt = charge.createdAt;
-        paidAt = charge.paidAt;
-        api = 'orders';
-      } else {
+        try {
+          const charge = await createPixOrder({
+            amount: chargeAmount,
+            description: `Peça Já · Assinatura ${body.businessName}`.slice(0, 230),
+            externalReference: body.orderDraftId,
+            payerEmail: email,
+            payerFirstName: firstName,
+            idempotencyKey,
+            metadata: planMeta,
+          });
+          mpId = charge.id;
+          status = charge.status;
+          copyPaste = charge.copyPaste;
+          qrCodeUrl = charge.qrCodeBase64
+            ? `data:image/png;base64,${charge.qrCodeBase64}`
+            : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(copyPaste)}`;
+          expiresAt = charge.expiresAt;
+          createdAt = charge.createdAt;
+          paidAt = charge.paidAt;
+          api = 'orders';
+          usedOrders = true;
+        } catch (ordersErr: any) {
+          console.error(
+            '[payments/pix] Orders assinatura falhou → Payments',
+            ordersErr?.message || ordersErr,
+            ordersErr?.body
+          );
+        }
+      }
+      if (!usedOrders) {
         const payment = await mpFetch('/v1/payments', {
           method: 'POST',
           headers: { 'X-Idempotency-Key': idempotencyKey },
@@ -305,39 +316,48 @@ export async function POST(request: Request) {
       useOrdersApi() && settlement.mode !== 'marketplace_split' && !sellerToken;
 
     if (preferOrders) {
-      const created = await createPixOrder({
-        amount: chargeAmount,
-        description: `Peça Já · ${body.businessName}`.slice(0, 230),
-        externalReference: body.orderDraftId,
-        payerEmail: email,
-        payerFirstName: firstName,
-        idempotencyKey,
-        metadata: orderMeta,
-      });
-      return Response.json({
-        ok: true,
-        charge: {
-          id: created.id,
-          status: created.status,
-          copyPaste: created.copyPaste,
-          qrCodeUrl: created.qrCodeBase64
-            ? `data:image/png;base64,${created.qrCodeBase64}`
-            : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(created.copyPaste)}`,
+      try {
+        const created = await createPixOrder({
           amount: chargeAmount,
-          split: { ...split, customerTotal: chargeAmount },
-          settlement: settlementPublic,
-          expiresAt: created.expiresAt,
-          createdAt: created.createdAt,
-          paidAt: created.paidAt,
-          orderDraftId: body.orderDraftId,
-          businessId: body.businessId,
-          businessName: body.businessName,
-          provider: 'mercadopago' as const,
-          mpPaymentId: created.id,
-          mpTransactionPaymentId: created.transactionPaymentId,
-          mpApi: 'orders' as const,
-        },
-      });
+          description: `Peça Já · ${body.businessName}`.slice(0, 230),
+          externalReference: body.orderDraftId,
+          payerEmail: email,
+          payerFirstName: firstName,
+          idempotencyKey,
+          metadata: orderMeta,
+        });
+        return Response.json({
+          ok: true,
+          charge: {
+            id: created.id,
+            status: created.status,
+            copyPaste: created.copyPaste,
+            qrCodeUrl: created.qrCodeBase64
+              ? `data:image/png;base64,${created.qrCodeBase64}`
+              : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(created.copyPaste)}`,
+            amount: chargeAmount,
+            split: { ...split, customerTotal: chargeAmount },
+            settlement: settlementPublic,
+            expiresAt: created.expiresAt,
+            createdAt: created.createdAt,
+            paidAt: created.paidAt,
+            orderDraftId: body.orderDraftId,
+            businessId: body.businessId,
+            businessName: body.businessName,
+            provider: 'mercadopago' as const,
+            mpPaymentId: created.id,
+            mpTransactionPaymentId: created.transactionPaymentId,
+            mpApi: 'orders' as const,
+          },
+        });
+      } catch (ordersErr: any) {
+        console.error(
+          '[payments/pix] Orders falhou, tentando /v1/payments',
+          ordersErr?.message || ordersErr,
+          ordersErr?.body
+        );
+        // Continua no Payments abaixo — cliente não pode ficar sem QR.
+      }
     }
 
     const payment = await mpFetch('/v1/payments', {

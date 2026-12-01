@@ -41,7 +41,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
   const returnHint = useMemo(() => {
     if (!returnPath) return null;
     if (returnPath === '/checkout') {
-      return 'Pix e cartão precisam da conta na nuvem. Entre com e-mail e senha — o carrinho continua salvo.';
+      return 'Ao entrar, a conta já fica na nuvem e o Pix libera. O carrinho continua salvo.';
     }
     return 'Depois de entrar você volta para onde estava.';
   }, [returnPath]);
