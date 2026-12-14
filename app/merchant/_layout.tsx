@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { View, ActivityIndicator, StyleSheet, Text } from 'react-native';
+import { View, ActivityIndicator, StyleSheet, Text, Platform } from 'react-native';
 import { Stack, useFocusEffect, usePathname, router } from 'expo-router';
 import { MobileShell } from '@/components/MobileShell';
 import { useAuth } from '@/context/AuthContext';
@@ -53,6 +53,7 @@ export default function MerchantLayout() {
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
+      setReady(false);
       (async () => {
         await hydratePartnerShops();
 
@@ -127,7 +128,13 @@ export default function MerchantLayout() {
           <ShopAutoCloseWatcher />
         </>
       ) : null}
-      <Stack screenOptions={{ headerShown: false, animation: 'slide_from_right' }} />
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          animation: Platform.OS === 'web' ? 'none' : 'slide_from_right',
+          contentStyle: { flex: 1, backgroundColor: theme.colors.background },
+        }}
+      />
     </View>
   );
 }

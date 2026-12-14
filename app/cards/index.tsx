@@ -99,10 +99,7 @@ export default function CardsScreen() {
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.colors.primary} />
         }
       >
-        <Text style={styles.hint}>
-          Cartões ficam salvos neste aparelho sem número completo nem CVV — só o token do
-          Mercado Pago. O pedido só confirma depois que o banco aprovar a cobrança.
-        </Text>
+        <Text style={styles.hint}>Cartões salvos com segurança. O banco confirma cada cobrança.</Text>
 
         {loading ? (
           <Text style={styles.emptyText}>Carregando…</Text>

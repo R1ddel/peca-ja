@@ -169,15 +169,19 @@ export default function DriverRegisterScreen() {
         return;
       }
 
-      const authLogin = await login(email.trim().toLowerCase(), password);
-      if (!authLogin.success) {
-        await register({
-          name: name.trim(),
-          email: email.trim().toLowerCase(),
-          phone: phone.trim(),
-          password,
-          address: city.trim(),
-        });
+      try {
+        const authLogin = await login(email.trim().toLowerCase(), password);
+        if (!authLogin.success) {
+          await register({
+            name: name.trim(),
+            email: email.trim().toLowerCase(),
+            phone: phone.trim(),
+            password,
+            address: city.trim(),
+          });
+        }
+      } catch {
+        // Sessão do app cliente é opcional — o painel usa driver session.
       }
 
       await setDriverSession({
@@ -200,7 +204,20 @@ export default function DriverRegisterScreen() {
         return;
       }
 
+      // Garante que a sessão ficou gravada antes de montar o layout protegido.
+      await setDriverSession({
+        applicationId: result.application.id,
+        email: result.application.email,
+        loggedAt: new Date().toISOString(),
+      });
+
       router.replace('/driver' as any);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Não concluímos o cadastro. Tente de novo ou faça login.';
+      setError(msg);
     } finally {
       setLoading(false);
     }

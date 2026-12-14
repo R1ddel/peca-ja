@@ -54,13 +54,25 @@ function dedicatedApiFromEnv(): string | null {
   return null;
 }
 
+/** API de produção (Railway) — pagamentos/ledger não rodam no free plan do Expo Hosting. */
+const PROD_API_FALLBACK = 'https://api-production-8092.up.railway.app';
+
+function isExpoHostingHostname(host: string): boolean {
+  const h = host.toLowerCase();
+  return h.endsWith('.expo.app') || h.endsWith('.exp.direct');
+}
+
 export function getApiBaseUrl(): string {
   const dedicated = dedicatedApiFromEnv();
   if (dedicated) return dedicated;
 
-  // Túnel público (loca.lt / cloudflare): usa a mesma origem e o Metro faz proxy pra :8787
+  // Web no Expo Hosting: NÃO use a própria origem (Cloudflare free sem sockets/DB).
   if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.hostname) {
     const host = window.location.hostname;
+    if (host && isExpoHostingHostname(host)) {
+      return PROD_API_FALLBACK;
+    }
+    // Túnel público (loca.lt / cloudflare): mesma origem / proxy Metro
     if (host && host !== 'localhost' && host !== '127.0.0.1') {
       return stripSlash(window.location.origin);
     }
@@ -123,9 +135,12 @@ export function getFleetBaseUrl(): string {
   const dedicated = dedicatedApiFromEnv();
   if (dedicated) return dedicated;
 
-  // No link público, localhost seria o celular de quem abriu — não o servidor.
   if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.hostname) {
     const host = window.location.hostname;
+    if (host && isExpoHostingHostname(host)) {
+      return PROD_API_FALLBACK;
+    }
+    // No link público, localhost seria o celular de quem abriu — não o servidor.
     if (host && host !== 'localhost' && host !== '127.0.0.1') {
       return stripSlash(window.location.origin);
     }

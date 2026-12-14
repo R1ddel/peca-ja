@@ -31,7 +31,7 @@ import type {
 } from '@/services/platformTypes';
 import { mergeOrderFields, mergeOrdersPreferNewer } from '@/utils/orderMerge';
 import { hasOpenOrderCredit } from '@/services/orderLedgerServer';
-import { applyCeoBootstrap } from '@/services/platformRoles';
+import { applyCeoBootstrap, isStaffRole } from '@/services/platformRoles';
 import { handleAdminPlatformAction } from '@/services/platformAdminHandlers';
 import {
   dualWriteAuthSafe,
@@ -78,9 +78,11 @@ function orderVisibleToUser(order: Order, user: PlatformUser): boolean {
 }
 
 function userOwnsBusiness(state: PlatformState, user: PlatformUser, businessId: string): boolean {
-  return state.shops.some(
-    (s) => s.businessId === businessId && s.ownerUserId === user.id
-  );
+  if (state.shops.some((s) => s.businessId === businessId && s.ownerUserId === user.id)) {
+    return true;
+  }
+  // HQ (CEO/staff) precisa lançar crédito/ajuste sem ser o dono cadastrado.
+  return isStaffRole(applyCeoBootstrap(user).platformRole);
 }
 
 function ownedBusinessIds(state: PlatformState, user: PlatformUser): Set<string> {
@@ -1049,6 +1051,96 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
       return {
         state: { ...state, applications },
         result: { ok: true as const, application: next },
+      };
+    });
+  }
+
+  if (action.action === 'support_order_ready') {
+    if (!supportPinOk(action.pin)) {
+      return { ok: false, code: 'AUTH', message: 'PIN de suporte inválido.' };
+    }
+    const orderId = String(action.orderId || '').trim();
+    if (!orderId) {
+      return { ok: false, code: 'VALIDATION', message: 'orderId obrigatório.' };
+    }
+    const offerToFleetId = String(action.offerToFleetId || '').trim() || null;
+    const now = new Date();
+    const expires = new Date(now.getTime() + 10 * 60 * 1000);
+    return mutatePlatformState((state) => {
+      const orders = [...(state.orders || [])];
+      const idx = orders.findIndex((o: any) => o?.id === orderId);
+      if (idx < 0) {
+        return {
+          state,
+          result: { ok: false as const, code: 'NOT_FOUND', message: 'Pedido não encontrado.' },
+        };
+      }
+      const current: any = orders[idx];
+      const next = {
+        ...current,
+        status: 'preparando',
+        kitchenReadyAt: now.toISOString(),
+        preparedLineIds: Array.isArray(current.items)
+          ? current.items.map((i: any) => i.lineId).filter(Boolean)
+          : current.preparedLineIds,
+        offeredToDriverId: offerToFleetId || current.offeredToDriverId || null,
+        offerExpiresAt: offerToFleetId ? expires.toISOString() : current.offerExpiresAt || null,
+        offerDeclinedBy: [],
+        updatedAt: now.toISOString(),
+      };
+      orders[idx] = next;
+      return {
+        state: { ...state, orders },
+        result: {
+          ok: true as const,
+          order: {
+            id: next.id,
+            status: next.status,
+            kitchenReadyAt: next.kitchenReadyAt,
+            offeredToDriverId: next.offeredToDriverId,
+            offerExpiresAt: next.offerExpiresAt,
+            businessName: next.businessName,
+            city: next.city,
+          },
+        },
+      };
+    });
+  }
+
+  if (action.action === 'support_approve_driver') {
+    if (!supportPinOk(action.pin)) {
+      return { ok: false, code: 'AUTH', message: 'PIN de suporte inválido.' };
+    }
+    const email = String(action.email || '')
+      .trim()
+      .toLowerCase();
+    const applicationId = String(action.applicationId || '').trim();
+    return mutatePlatformState((state) => {
+      const now = new Date().toISOString();
+      const approved: { id: string; email: string; name: string }[] = [];
+      const applications = (state.applications || []).map((a) => {
+        if (a.role !== 'driver') return a;
+        if (a.status === 'rejected') return a;
+        if (applicationId && a.id !== applicationId) return a;
+        if (email && a.email.trim().toLowerCase() !== email) return a;
+        if (!applicationId && !email && a.status === 'approved') return a;
+        approved.push({ id: a.id, email: a.email, name: a.name });
+        const raw = { ...(a.raw || {}) };
+        raw.termsStatus = raw.termsStatus || 'accepted';
+        return {
+          ...a,
+          status: 'approved' as const,
+          updatedAt: now,
+          raw,
+          timeline: [
+            ...(a.timeline || []),
+            { at: now, text: 'Aprovado pelo suporte (piloto).' },
+          ],
+        };
+      });
+      return {
+        state: { ...state, applications },
+        result: { ok: true as const, approved, count: approved.length },
       };
     });
   }

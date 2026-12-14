@@ -17,6 +17,7 @@ export type DriverWithdrawApiResult = {
   status?: 'pending' | 'processing' | 'paid' | 'failed';
   endToEndId?: string | null;
   simulated?: boolean;
+  manual?: boolean;
   message?: string;
   code?: string;
   amount?: number;
@@ -61,6 +62,8 @@ async function postWithdraw(body: Record<string, unknown>): Promise<DriverWithdr
     status: json.status,
     endToEndId: json.endToEndId ?? null,
     simulated: !!json.simulated,
+    manual: !!json.manual,
+    message: json.message ? String(json.message) : undefined,
     amount: typeof json.amount === 'number' ? json.amount : undefined,
   };
 }
@@ -131,6 +134,15 @@ export async function executeDriverWithdraw(params: {
       wallet: failed ?? wallet,
       entryId: entry.id,
       api,
+    };
+  }
+
+  // Fila manual (ops manda Pix) — não poll MP.
+  if (api.manual) {
+    return {
+      wallet,
+      entryId: entry.id,
+      api: { ...api, status: 'pending' },
     };
   }
 

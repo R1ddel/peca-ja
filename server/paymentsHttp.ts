@@ -13,6 +13,7 @@ import { POST as postOrderCredit } from '@/app/api/payments/order-credit+api';
 import { POST as postSplitRelease } from '@/app/api/payments/split-release+api';
 import { POST as postPayoutProfile } from '@/app/api/payments/payout-profile+api';
 import { POST as postPlanStatus } from '@/app/api/payments/plan-status+api';
+import { POST as postPlanGrant } from '@/app/api/payments/plan-grant+api';
 
 function json(data: unknown, status = 200) {
   return Response.json(data, { status });
@@ -75,6 +76,10 @@ export async function handlePaymentsRequest(request: Request): Promise<Response 
     return postPlanStatus(request);
   }
 
+  if (path === '/api/payments/plan-grant' && method === 'POST') {
+    return postPlanGrant(request);
+  }
+
   if (path === '/api/payments/card/charge' && method === 'POST') {
     return postCardCharge(request);
   }
@@ -96,6 +101,7 @@ export async function handlePaymentsRequest(request: Request): Promise<Response 
       'payout-profile',
       'webhook',
       'plan-status',
+      'plan-grant',
       'card',
     ]);
     if (!reserved.has(id.toLowerCase())) {

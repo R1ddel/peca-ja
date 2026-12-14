@@ -114,8 +114,16 @@ export function PaymentScreen({
       cancelled = true;
       cleanup();
     };
+    // Regenera se frete/total mudarem (ex.: GPS recalculou depois do draftId).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, chargeInput?.orderDraftId]);
+  }, [
+    visible,
+    chargeInput?.orderDraftId,
+    chargeInput?.deliveryFeeOverride,
+    chargeInput?.subtotal,
+    chargeInput?.discount,
+    chargeInput?.itemUnits,
+  ]);
 
   function cleanup() {
     pollRef.current?.stop();

@@ -40,6 +40,21 @@ const responsiveBackground = `
 body {
   background-color: #fff;
 }
+input,
+textarea,
+select,
+[contenteditable="true"] {
+  outline: none !important;
+  box-shadow: none !important;
+  -webkit-appearance: none;
+  appearance: none;
+}
+input:focus,
+textarea:focus,
+select:focus {
+  outline: none !important;
+  box-shadow: none !important;
+}
 @media (prefers-color-scheme: dark) {
   body {
     background-color: #000;

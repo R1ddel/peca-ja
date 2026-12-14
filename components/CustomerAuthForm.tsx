@@ -41,7 +41,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
   const returnHint = useMemo(() => {
     if (!returnPath) return null;
     if (returnPath === '/checkout') {
-      return 'Ao entrar, a conta já fica na nuvem e o Pix libera. O carrinho continua salvo.';
+      return 'Depois de entrar você volta ao checkout.';
     }
     return 'Depois de entrar você volta para onde estava.';
   }, [returnPath]);
@@ -251,7 +251,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
               <PecaJaLogo size="md" showName={false} />
             </View>
             <Text style={styles.brand}>Peça Já</Text>
-            <Text style={styles.heroSub}>Sua conta na cidade — nuvem + este celular</Text>
+            <Text style={styles.heroSub}>Entre para pedir e acompanhar</Text>
           </LinearGradient>
 
           <View style={styles.card}>
@@ -299,10 +299,10 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
               />
               <Text style={styles.statusText}>
                 {apiOnline === true
-                  ? 'Nuvem online — login e recuperação na conta real'
+                  ? 'Online'
                   : apiOnline === false
-                    ? 'Nuvem offline — dá para entrar se a conta já estiver neste celular'
-                    : 'Checando nuvem…'}
+                    ? 'Offline'
+                    : 'Conectando…'}
               </Text>
             </View>
 
@@ -328,10 +328,8 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
 
             {mode === 'login' ? (
               <>
-                <Text style={styles.title}>Bem-vindo de volta</Text>
-                <Text style={styles.subtitle}>
-                  Use o mesmo e-mail da conta. Se a senha falhar, vá em Recuperar — geramos um código na hora.
-                </Text>
+                <Text style={styles.title}>Entrar</Text>
+                <Text style={styles.subtitle}>E-mail e senha da sua conta.</Text>
                 <Input
                   label="E-mail"
                   placeholder="seu@email.com"
@@ -487,9 +485,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
                         setError('');
                         switchMode('register');
                         setEmail(keep);
-                        setInfo(
-                          'Crie a conta com este e-mail. Depois o login usa a nuvem em qualquer celular.'
-                        );
+                        setInfo('Crie a conta com este e-mail.');
                       }}
                       style={styles.linkBtn}
                     >
@@ -503,9 +499,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
             {mode === 'register' ? (
               <>
                 <Text style={styles.title}>Criar conta</Text>
-                <Text style={styles.subtitle}>
-                  A conta é gravada na nuvem. Depois você entra neste e em qualquer celular com o mesmo e-mail.
-                </Text>
+                <Text style={styles.subtitle}>Preencha os dados para criar sua conta.</Text>
                 <Input
                   label="Nome"
                   placeholder="Como quer ser chamado"

@@ -1,5 +1,12 @@
 import React, { useCallback, useState } from 'react';
-import { View, StyleSheet, ActivityIndicator, Text, TouchableOpacity } from 'react-native';
+import {
+  View,
+  StyleSheet,
+  ActivityIndicator,
+  Text,
+  TouchableOpacity,
+  Platform,
+} from 'react-native';
 import { Stack, useFocusEffect, usePathname, router } from 'expo-router';
 import { theme } from '@/constants/theme';
 import { DriverChatWatcher } from '@/components/DriverChatWatcher';
@@ -14,6 +21,16 @@ function isPublicDriverPath(pathname?: string | null) {
   );
 }
 
+const stackScreenOptions = {
+  headerShown: false as const,
+  // slide_from_right no web costuma deixar tela preta/vazia (sem Reanimated).
+  animation: (Platform.OS === 'web' ? 'none' : 'slide_from_right') as 'none' | 'slide_from_right',
+  contentStyle: {
+    flex: 1,
+    backgroundColor: theme.colors.background,
+  },
+};
+
 /**
  * Layout do painel do entregador — exige sessão (exceto login/cadastro/termos).
  */
@@ -26,19 +43,34 @@ export default function DriverLayout() {
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
+      // Evita flash de "Faça login" / Stack vazio enquanto a sessão ainda não foi lida.
+      setReady(false);
+
       (async () => {
-        if (isPublicDriverPath(pathname)) {
+        try {
+          if (isPublicDriverPath(pathname)) {
+            if (!cancelled) {
+              setAuthed(true);
+              setReady(true);
+            }
+            return;
+          }
+
+          const session = await Promise.race([
+            getDriverSession(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+          ]);
+          if (cancelled) return;
+          setAuthed(!!session);
+          setReady(true);
+        } catch {
           if (!cancelled) {
             setAuthed(false);
             setReady(true);
           }
-          return;
         }
-        const session = await getDriverSession();
-        if (cancelled) return;
-        setAuthed(!!session);
-        setReady(true);
       })();
+
       return () => {
         cancelled = true;
       };
@@ -49,6 +81,7 @@ export default function DriverLayout() {
     return (
       <View style={styles.center}>
         <ActivityIndicator color={theme.colors.primary} />
+        <Text style={styles.sub}>Abrindo painel…</Text>
       </View>
     );
   }
@@ -74,7 +107,7 @@ export default function DriverLayout() {
   return (
     <View style={styles.root}>
       {!publicPath ? <DriverChatWatcher /> : null}
-      <Stack screenOptions={{ headerShown: false, animation: 'slide_from_right' }} />
+      <Stack screenOptions={stackScreenOptions} />
     </View>
   );
 }

@@ -19,7 +19,6 @@ import { resolveDriverApplication } from '@/utils/partners';
 import { getBusinessById } from '@/data/businesses';
 import { formatPrice } from '@/data/businesses';
 import { CashHandoffCard } from '@/components/CashHandoffCard';
-import { openGoogleToPlace, openWazeToPlace } from '@/utils/openMaps';
 import { DriverRouteMap } from '@/components/DriverRouteMap';
 import {
   driverFleetId,
@@ -234,35 +233,19 @@ export default function DriverOrderDetailScreen() {
           <Ionicons name="storefront" size={22} color={ACCENT} />
           <View style={{ flex: 1 }}>
             <Text style={styles.navTitle}>{order.businessName}</Text>
-            <Text style={styles.navSub}>{shopAddress || 'Abrir no GPS'}</Text>
-            <View style={styles.gpsRow}>
-              <TouchableOpacity
-                style={styles.wazeBtn}
-                onPress={() =>
-                  void openWazeToPlace({
-                    address: shopAddress,
-                    label: order.businessName,
-                    latitude: order.businessLatitude,
-                    longitude: order.businessLongitude,
-                  })
-                }
-              >
-                <Text style={styles.wazeBtnText}>Waze</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.googleBtn}
-                onPress={() =>
-                  void openGoogleToPlace({
-                    address: shopAddress,
-                    label: order.businessName,
-                    latitude: order.businessLatitude,
-                    longitude: order.businessLongitude,
-                  })
-                }
-              >
-                <Text style={styles.googleBtnText}>Google</Text>
-              </TouchableOpacity>
-            </View>
+            <Text style={styles.navSub}>{shopAddress || 'Use o mapa da corrida acima'}</Text>
+            <TouchableOpacity
+              style={styles.inAppNavBtn}
+              onPress={() =>
+                router.push({
+                  pathname: '/driver/nav/[id]' as any,
+                  params: { id: order.id },
+                })
+              }
+            >
+              <Ionicons name="map" size={16} color="#fff" />
+              <Text style={styles.inAppNavBtnText}>Ver rota no Peça Já</Text>
+            </TouchableOpacity>
           </View>
         </View>
 
@@ -283,42 +266,18 @@ export default function DriverOrderDetailScreen() {
             {customerTarget.source ? (
               <Text style={styles.navSub}>{deliveryTargetLabel(customerTarget.source)}</Text>
             ) : null}
-            <View style={styles.gpsRow}>
-              <TouchableOpacity
-                style={styles.wazeBtn}
-                onPress={() =>
-                  void openWazeToPlace({
-                    address: order.address,
-                    label: order.customerName || 'Cliente',
-                    latitude: customerTarget.precise
-                      ? customerTarget.point?.latitude
-                      : undefined,
-                    longitude: customerTarget.precise
-                      ? customerTarget.point?.longitude
-                      : undefined,
-                  })
-                }
-              >
-                <Text style={styles.wazeBtnText}>Waze</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.googleBtn}
-                onPress={() =>
-                  void openGoogleToPlace({
-                    address: order.address,
-                    label: order.customerName || 'Cliente',
-                    latitude: customerTarget.precise
-                      ? customerTarget.point?.latitude
-                      : undefined,
-                    longitude: customerTarget.precise
-                      ? customerTarget.point?.longitude
-                      : undefined,
-                  })
-                }
-              >
-                <Text style={styles.googleBtnText}>Google</Text>
-              </TouchableOpacity>
-            </View>
+            <TouchableOpacity
+              style={styles.inAppNavBtn}
+              onPress={() =>
+                router.push({
+                  pathname: '/driver/nav/[id]' as any,
+                  params: { id: order.id },
+                })
+              }
+            >
+              <Ionicons name="navigate" size={16} color="#fff" />
+              <Text style={styles.inAppNavBtnText}>Rota até o cliente no Peça Já</Text>
+            </TouchableOpacity>
           </View>
         </View>
 
@@ -451,21 +410,18 @@ const styles = StyleSheet.create({
   },
   navTitle: { fontWeight: '700', color: theme.colors.text },
   navSub: { fontSize: 12, color: theme.colors.textMuted, marginTop: 2 },
-  gpsRow: { flexDirection: 'row', gap: 8, marginTop: 10 },
-  wazeBtn: {
-    backgroundColor: '#33CCFF',
+  inAppNavBtn: {
+    marginTop: 10,
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#7C3AED',
     borderRadius: 999,
-    paddingVertical: 6,
-    paddingHorizontal: 12,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
   },
-  wazeBtnText: { color: '#0F172A', fontWeight: '800', fontSize: 12 },
-  googleBtn: {
-    backgroundColor: '#F5F3FF',
-    borderRadius: 999,
-    paddingVertical: 6,
-    paddingHorizontal: 12,
-  },
-  googleBtnText: { color: '#7C3AED', fontWeight: '800', fontSize: 12 },
+  inAppNavBtnText: { color: '#fff', fontWeight: '800', fontSize: 12 },
   readyBox: {
     flexDirection: 'row',
     gap: 8,

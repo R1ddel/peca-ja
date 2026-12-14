@@ -481,6 +481,20 @@ export async function platformAdminLedgerAdjust(
 ) {
   return post({ action: 'admin_ledger_adjust', token, ...input });
 }
+export async function platformAdminWithdrawalsList(
+  token: string,
+  status: 'pending' | 'paid' | 'cancelled' | 'all' = 'pending'
+) {
+  return post({ action: 'admin_withdrawals_list', token, status } as any);
+}
+export async function platformAdminWithdrawalMarkPaid(
+  token: string,
+  id: string,
+  note?: string,
+  receipt?: string
+) {
+  return post({ action: 'admin_withdrawal_mark_paid', token, id, note, receipt } as any);
+}
 export async function platformSyncDriverApplication(
   token: string,
   application: {

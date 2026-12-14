@@ -97,6 +97,7 @@ function emptyState(): PlatformState {
     shops: [],
     ledger: [],
     payoutProfiles: [],
+    manualWithdrawals: [],
     tickets: [],
     chats: {},
     auditLogs: [],
@@ -125,6 +126,9 @@ function normalize(raw: unknown): PlatformState {
     shops: Array.isArray(p.shops) ? p.shops : [],
     ledger: Array.isArray(p.ledger) ? p.ledger : [],
     payoutProfiles: Array.isArray(p.payoutProfiles) ? p.payoutProfiles : [],
+    manualWithdrawals: Array.isArray((p as any).manualWithdrawals)
+      ? (p as any).manualWithdrawals
+      : [],
     tickets: Array.isArray(p.tickets) ? p.tickets : [],
     chats:
       p.chats && typeof p.chats === 'object' && !Array.isArray(p.chats)
