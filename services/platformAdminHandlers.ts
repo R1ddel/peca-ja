@@ -534,6 +534,54 @@ export async function handleAdminPlatformAction(
     };
   }
 
+  if (action.action === 'admin_refunds_list') {
+    const state = await loadAdminView(action);
+    const user = requireUser(state, action.token);
+    const gate = requirePerm(user, 'financial');
+    if (!gate.ok) return gate;
+    const shopName = (id: string) => state.shops.find((s) => s.businessId === id)?.name || id;
+    const userName = (id?: string) => {
+      if (!id) return '';
+      const u = state.users.find((x) => x.id === id);
+      return u?.name || u?.email || id;
+    };
+    const map = (o: (typeof state.orders)[number]) => ({
+      orderId: o.id,
+      shopName: shopName(o.businessId) || o.businessName,
+      customerName: o.customerName || userName(o.userId),
+      total: o.total,
+      status: o.status,
+      paymentId: o.paymentId || '',
+      paymentProvider: o.paymentProvider || '',
+      paymentConfirmed: !!o.paymentConfirmed,
+      createdAt: o.createdAt,
+      cancelReason: o.cancelReason || '',
+      cancelledBy: o.cancelledBy || '',
+      refundStatus: o.refundStatus || '',
+      refundId: o.refundId || '',
+      refundMessage: o.refundMessage || '',
+      refundAt: o.refundAt || '',
+    });
+    const refunded = state.orders
+      .filter((o) => ['processing', 'confirmed', 'failed'].includes(String(o.refundStatus || '')))
+      .sort((a, b) => new Date(b.refundAt || b.updatedAt).getTime() - new Date(a.refundAt || a.updatedAt).getTime())
+      .map(map);
+    const since = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    const eligible = state.orders
+      .filter(
+        (o) =>
+          o.paymentConfirmed &&
+          !!o.paymentId &&
+          !String(o.paymentId).match(/^(mock_|local_|sim_)/) &&
+          !['processing', 'confirmed'].includes(String(o.refundStatus || '')) &&
+          new Date(o.createdAt).getTime() >= since
+      )
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 60)
+      .map(map);
+    return { ok: true, refunds: refunded, eligible };
+  }
+
   if (action.action === 'admin_withdrawal_mark_paid') {
     const state0 = await loadAdminView(action);
     const actor = requireUser(state0, action.token);

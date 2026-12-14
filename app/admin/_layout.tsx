@@ -47,6 +47,7 @@ const NAV: NavItem[] = [
   { href: '/admin/finance', label: 'Financeiro', icon: '₿', perm: 'financial', section: 'Financeiro' },
   { href: '/admin/wallets', label: 'Carteiras', icon: '▭', perm: 'financial', section: 'Financeiro' },
   { href: '/admin/withdrawals', label: 'Saques', icon: '⇄', perm: 'financial', section: 'Financeiro' },
+  { href: '/admin/refunds', label: 'Estornos', icon: '↺', perm: 'financial', section: 'Financeiro' },
   { href: '/admin/crm', label: 'Cadastros', icon: '⇉', perm: 'crm', section: 'Operação' },
   { href: '/admin/reports', label: 'Crescimento', icon: '▤', section: 'Análises' },
   { href: '/admin/marketing', label: 'Marketing', icon: '✧', perm: 'marketing_manage', section: 'Marketing' },

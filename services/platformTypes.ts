@@ -473,6 +473,10 @@ export type PlatformAction =
       status?: ManualWithdrawRequest['status'] | 'all';
     }
   | {
+      action: 'admin_refunds_list';
+      token: string;
+    }
+  | {
       action: 'admin_withdrawal_mark_paid';
       token: string;
       id: string;

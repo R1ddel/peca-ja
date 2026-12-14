@@ -487,6 +487,9 @@ export async function platformAdminWithdrawalsList(
 ) {
   return post({ action: 'admin_withdrawals_list', token, status } as any);
 }
+export async function platformAdminRefundsList(token: string) {
+  return post({ action: 'admin_refunds_list', token } as any);
+}
 export async function platformAdminWithdrawalMarkPaid(
   token: string,
   id: string,
