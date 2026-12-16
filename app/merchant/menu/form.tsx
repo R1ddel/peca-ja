@@ -46,6 +46,66 @@ function newId(prefix: string) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
+type AddonPreset = {
+  id: string;
+  label: string;
+  groupName: string;
+  required?: boolean;
+  maxSelect: number;
+  options: { name: string; price: string }[];
+};
+
+const ADDON_PRESETS: AddonPreset[] = [
+  {
+    id: 'extras',
+    label: 'Extras',
+    groupName: 'Adicionais',
+    maxSelect: 8,
+    options: [
+      { name: 'Bacon', price: '4,50' },
+      { name: 'Queijo extra', price: '3,50' },
+      { name: 'Ovo', price: '2,50' },
+      { name: 'Catupiry', price: '4,00' },
+      { name: 'Cheddar', price: '3,50' },
+    ],
+  },
+  {
+    id: 'molhos',
+    label: 'Molhos',
+    groupName: 'Molhos',
+    maxSelect: 3,
+    options: [
+      { name: 'Barbecue', price: '1,50' },
+      { name: 'Maionese da casa', price: '1,50' },
+      { name: 'Mostarda e mel', price: '1,50' },
+      { name: 'Molho picante', price: '1,00' },
+    ],
+  },
+  {
+    id: 'ponto',
+    label: 'Ponto da carne',
+    groupName: 'Ponto da carne',
+    required: true,
+    maxSelect: 1,
+    options: [
+      { name: 'Mal passada', price: '0' },
+      { name: 'Ao ponto', price: '0' },
+      { name: 'Bem passada', price: '0' },
+    ],
+  },
+  {
+    id: 'tamanho',
+    label: 'Tamanho',
+    groupName: 'Tamanho',
+    required: true,
+    maxSelect: 1,
+    options: [
+      { name: 'Normal', price: '0' },
+      { name: 'Grande', price: '3,00' },
+    ],
+  },
+];
+
 export default function MerchantMenuFormScreen() {
   const { itemId } = useLocalSearchParams<{ itemId?: string }>();
   const { user } = useAuth();
@@ -139,10 +199,35 @@ export default function MerchantMenuFormScreen() {
         id: newId('grp'),
         name: 'Adicionais',
         required: false,
-        maxSelect: '1',
-        options: [{ id: newId('opt'), name: '', price: '0' }],
+        maxSelect: '8',
+        options: [
+          { id: newId('opt'), name: '', price: '0' },
+          { id: newId('opt'), name: '', price: '0' },
+        ],
       },
     ]);
+  }
+
+  function applyPreset(preset: AddonPreset) {
+    setAddonGroups((prev) => {
+      if (prev.some((g) => g.name.trim().toLowerCase() === preset.groupName.toLowerCase())) {
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          id: newId('grp'),
+          name: preset.groupName,
+          required: !!preset.required,
+          maxSelect: String(preset.maxSelect),
+          options: preset.options.map((o) => ({
+            id: newId('opt'),
+            name: o.name,
+            price: o.price,
+          })),
+        },
+      ];
+    });
   }
 
   function updateGroup(id: string, patch: Partial<DraftGroup>) {
@@ -405,6 +490,136 @@ export default function MerchantMenuFormScreen() {
           multiline
         />
 
+        <View style={styles.addonsBlock}>
+          <View style={styles.addonsHead}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.addonsTitle}>Adicionais do pedido</Text>
+              <Text style={styles.addonsHint}>
+                Bacon, ponto da carne, tamanho, molho… o cliente escolhe na hora de pedir.
+              </Text>
+            </View>
+            {addonGroups.length > 0 ? (
+              <TouchableOpacity onPress={addGroup} activeOpacity={0.85} style={styles.addonsAddBtn}>
+                <Ionicons name="add" size={18} color="#fff" />
+                <Text style={styles.addonsAddBtnText}>Grupo</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+
+          {addonGroups.length === 0 ? (
+            <TouchableOpacity style={styles.addonsEmpty} onPress={addGroup} activeOpacity={0.9}>
+              <View style={styles.addonsEmptyIcon}>
+                <Ionicons name="add-circle-outline" size={28} color={theme.colors.primary} />
+              </View>
+              <Text style={styles.addonsEmptyTitle}>Adicionar adicionais</Text>
+              <Text style={styles.addonsEmptyText}>
+                Toque para criar um grupo (ex.: Extras) e as opções com preço.
+              </Text>
+            </TouchableOpacity>
+          ) : null}
+
+          {addonGroups.length === 0 ? (
+            <View style={styles.presetWrap}>
+              <Text style={styles.presetLabel}>Atalhos prontos</Text>
+              <View style={styles.presetRow}>
+                {ADDON_PRESETS.map((preset) => (
+                  <TouchableOpacity
+                    key={preset.id}
+                    style={styles.presetChip}
+                    onPress={() => applyPreset(preset)}
+                    activeOpacity={0.85}
+                  >
+                    <Text style={styles.presetChipText}>{preset.label}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </View>
+          ) : (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.presetRow}
+            >
+              {ADDON_PRESETS.map((preset) => (
+                <TouchableOpacity
+                  key={preset.id}
+                  style={styles.presetChip}
+                  onPress={() => applyPreset(preset)}
+                  activeOpacity={0.85}
+                >
+                  <Text style={styles.presetChipText}>+ {preset.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+          )}
+
+          {addonGroups.map((g) => (
+            <View key={g.id} style={styles.groupCard}>
+              <View style={styles.groupTop}>
+                <TextInput
+                  style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                  value={g.name}
+                  onChangeText={(text) => updateGroup(g.id, { name: text })}
+                  placeholder="Nome do grupo (ex.: Extras)"
+                  placeholderTextColor={theme.colors.textMuted}
+                />
+                <TouchableOpacity onPress={() => removeGroup(g.id)} hitSlop={8}>
+                  <Ionicons name="trash-outline" size={18} color={theme.colors.error} />
+                </TouchableOpacity>
+              </View>
+              <View style={styles.groupMeta}>
+                <TouchableOpacity
+                  style={styles.check}
+                  onPress={() => updateGroup(g.id, { required: !g.required })}
+                >
+                  <Ionicons
+                    name={g.required ? 'checkbox' : 'square-outline'}
+                    size={18}
+                    color={theme.colors.primary}
+                  />
+                  <Text style={styles.checkText}>Obrigatório</Text>
+                </TouchableOpacity>
+                <View style={styles.maxRow}>
+                  <Text style={styles.maxLabel}>Máx.</Text>
+                  <TextInput
+                    style={styles.maxInput}
+                    value={g.maxSelect}
+                    onChangeText={(maxSelect) => updateGroup(g.id, { maxSelect })}
+                    keyboardType="number-pad"
+                    placeholderTextColor={theme.colors.textMuted}
+                  />
+                </View>
+              </View>
+              {g.options.map((o) => (
+                <View key={o.id} style={styles.optRow}>
+                  <TextInput
+                    style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                    value={o.name}
+                    onChangeText={(text) => updateOption(g.id, o.id, { name: text })}
+                    placeholder="Nome da opção"
+                    placeholderTextColor={theme.colors.textMuted}
+                  />
+                  <TextInput
+                    style={styles.optPrice}
+                    value={o.price}
+                    onChangeText={(p) => updateOption(g.id, o.id, { price: p })}
+                    placeholder="R$"
+                    keyboardType="decimal-pad"
+                    placeholderTextColor={theme.colors.textMuted}
+                  />
+                  <TouchableOpacity onPress={() => removeOption(g.id, o.id)} hitSlop={8}>
+                    <Ionicons name="close" size={18} color={theme.colors.textMuted} />
+                  </TouchableOpacity>
+                </View>
+              ))}
+              <TouchableOpacity onPress={() => addOption(g.id)} style={styles.addOpt}>
+                <Ionicons name="add" size={16} color={theme.colors.primary} />
+                <Text style={styles.addOptText}>Nova opção</Text>
+              </TouchableOpacity>
+            </View>
+          ))}
+        </View>
+
         <TouchableOpacity
           style={styles.check}
           onPress={() => setPopular((v) => !v)}
@@ -434,81 +649,6 @@ export default function MerchantMenuFormScreen() {
           Aparece no hub Conveniência do app (água, snacks, utilidades…), mesmo
           se sua loja for mercado, farmácia ou restaurante.
         </Text>
-
-        <View style={styles.addonsHead}>
-          <Text style={styles.addonsTitle}>Adicionais / variantes</Text>
-          <TouchableOpacity onPress={addGroup} activeOpacity={0.85}>
-            <Text style={styles.addonsAdd}>+ Grupo</Text>
-          </TouchableOpacity>
-        </View>
-        <Text style={styles.addonsHint}>
-          Ex.: ponto da carne, bebida, extras. O cliente escolhe no pedido.
-        </Text>
-
-        {addonGroups.map((g) => (
-          <View key={g.id} style={styles.groupCard}>
-            <View style={styles.groupTop}>
-              <TextInput
-                style={[styles.input, { flex: 1, marginBottom: 0 }]}
-                value={g.name}
-                onChangeText={(text) => updateGroup(g.id, { name: text })}
-                placeholder="Nome do grupo"
-                placeholderTextColor={theme.colors.textMuted}
-              />
-              <TouchableOpacity onPress={() => removeGroup(g.id)} hitSlop={8}>
-                <Ionicons name="trash-outline" size={18} color={theme.colors.error} />
-              </TouchableOpacity>
-            </View>
-            <View style={styles.groupMeta}>
-              <TouchableOpacity
-                style={styles.check}
-                onPress={() => updateGroup(g.id, { required: !g.required })}
-              >
-                <Ionicons
-                  name={g.required ? 'checkbox' : 'square-outline'}
-                  size={18}
-                  color={theme.colors.primary}
-                />
-                <Text style={styles.checkText}>Obrigatório</Text>
-              </TouchableOpacity>
-              <View style={styles.maxRow}>
-                <Text style={styles.maxLabel}>Máx.</Text>
-                <TextInput
-                  style={styles.maxInput}
-                  value={g.maxSelect}
-                  onChangeText={(maxSelect) => updateGroup(g.id, { maxSelect })}
-                  keyboardType="number-pad"
-                  placeholderTextColor={theme.colors.textMuted}
-                />
-              </View>
-            </View>
-            {g.options.map((o) => (
-              <View key={o.id} style={styles.optRow}>
-                <TextInput
-                  style={[styles.input, { flex: 1, marginBottom: 0 }]}
-                  value={o.name}
-                  onChangeText={(text) => updateOption(g.id, o.id, { name: text })}
-                  placeholder="Opção"
-                  placeholderTextColor={theme.colors.textMuted}
-                />
-                <TextInput
-                  style={styles.optPrice}
-                  value={o.price}
-                  onChangeText={(p) => updateOption(g.id, o.id, { price: p })}
-                  placeholder="0"
-                  keyboardType="decimal-pad"
-                  placeholderTextColor={theme.colors.textMuted}
-                />
-                <TouchableOpacity onPress={() => removeOption(g.id, o.id)} hitSlop={8}>
-                  <Ionicons name="close" size={18} color={theme.colors.textMuted} />
-                </TouchableOpacity>
-              </View>
-            ))}
-            <TouchableOpacity onPress={() => addOption(g.id)} style={styles.addOpt}>
-              <Text style={styles.addOptText}>+ Opção</Text>
-            </TouchableOpacity>
-          </View>
-        ))}
 
         <Button title="Salvar no cardápio" onPress={() => void save()} loading={saving} size="lg" />
       </KeyboardScreen>
@@ -667,23 +807,97 @@ const styles = StyleSheet.create({
     marginBottom: theme.spacing.sm,
     marginTop: -4,
   },
+  addonsBlock: {
+    marginTop: theme.spacing.md,
+    marginBottom: theme.spacing.md,
+    padding: 14,
+    borderRadius: 16,
+    borderWidth: 1.5,
+    borderColor: theme.colors.primary,
+    backgroundColor: theme.colors.primaryLight,
+    gap: 10,
+  },
   addonsHead: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     justifyContent: 'space-between',
-    marginTop: theme.spacing.md,
+    gap: 10,
   },
   addonsTitle: {
     fontWeight: theme.fontWeight.extrabold,
     color: theme.colors.text,
+    fontSize: 16,
+  },
+  addonsAddBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: theme.colors.primary,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 999,
+  },
+  addonsAddBtnText: {
+    color: '#fff',
+    fontWeight: theme.fontWeight.bold,
+    fontSize: 13,
+  },
+  addonsHint: {
+    color: theme.colors.textSecondary,
+    fontSize: 12,
+    marginTop: 4,
+    lineHeight: 17,
+  },
+  addonsEmpty: {
+    backgroundColor: theme.colors.surface,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderStyle: 'dashed',
+    paddingVertical: 18,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    gap: 6,
+  },
+  addonsEmptyIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: theme.colors.primaryLight,
+    marginBottom: 4,
+  },
+  addonsEmptyTitle: {
+    color: theme.colors.text,
+    fontWeight: theme.fontWeight.extrabold,
     fontSize: 15,
   },
-  addonsAdd: { color: theme.colors.primary, fontWeight: theme.fontWeight.bold },
-  addonsHint: {
+  addonsEmptyText: {
     color: theme.colors.textMuted,
     fontSize: 12,
-    marginBottom: 8,
-    marginTop: 4,
+    textAlign: 'center',
+    lineHeight: 17,
+  },
+  presetWrap: { gap: 6 },
+  presetLabel: {
+    color: theme.colors.textSecondary,
+    fontSize: 12,
+    fontWeight: theme.fontWeight.semibold,
+  },
+  presetRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  presetChip: {
+    backgroundColor: theme.colors.surface,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  presetChipText: {
+    color: theme.colors.text,
+    fontSize: 13,
+    fontWeight: theme.fontWeight.semibold,
   },
   groupCard: {
     backgroundColor: theme.colors.surface,
@@ -691,7 +905,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: theme.colors.border,
     padding: 12,
-    marginBottom: 10,
     gap: 8,
   },
   groupTop: { flexDirection: 'row', alignItems: 'center', gap: 10 },
@@ -723,6 +936,11 @@ const styles = StyleSheet.create({
     color: theme.colors.text,
     backgroundColor: theme.colors.background,
   },
-  addOpt: { paddingVertical: 4 },
+  addOpt: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 6,
+  },
   addOptText: { color: theme.colors.primary, fontWeight: theme.fontWeight.semibold },
 });

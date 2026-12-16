@@ -1,5 +1,6 @@
 /**
- * Rota do motoboy na web — Google Maps dentro do app + atalho Waze.
+ * Rota do motoboy na web — Google Maps embutido no Peça Já.
+ * Visual do Maps, sem abrir app externo.
  */
 import React, { useEffect, useMemo, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
@@ -119,6 +120,7 @@ export function DriverRouteMap({
       cancelled = true;
       clearTimeout(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [order.id, phase, routeKey(origin, target), routeLabel]);
 
   function openFullscreen() {
@@ -127,6 +129,8 @@ export function DriverRouteMap({
       params: { id: order.id },
     });
   }
+
+  const mapHeight = compact ? 220 : fullscreen ? 480 : featured ? 320 : 280;
 
   return (
     <View style={[styles.box, featured && styles.boxFeatured, fullscreen && styles.boxFull]}>
@@ -157,14 +161,14 @@ export function DriverRouteMap({
           cityLabel={phase === 'to_shop' ? order.businessName : order.address}
           destination={destination}
           destinationLabel={phase === 'to_shop' ? 'Loja' : 'Cliente'}
-          height={compact ? 200 : fullscreen ? 420 : 240}
+          height={mapHeight}
         />
       </View>
 
       {!fullscreen ? (
         <TouchableOpacity style={styles.btn} onPress={openFullscreen}>
-          <Ionicons name="map" size={16} color={theme.colors.primary} />
-          <Text style={styles.btnTextAlt}>Abrir em tela cheia</Text>
+          <Ionicons name="expand" size={16} color={theme.colors.primary} />
+          <Text style={styles.btnTextAlt}>Abrir mapa em tela cheia</Text>
         </TouchableOpacity>
       ) : null}
     </View>

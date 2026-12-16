@@ -119,6 +119,14 @@ export async function POST(request: Request) {
     }
 
     if (!isService && sessionUserId) {
+      const sessionUser = state.users.find((u) => u.id === sessionUserId);
+      let isStaff = false;
+      try {
+        const { applyCeoBootstrap, isStaffRole } = await import('@/services/platformRoles');
+        isStaff = !!(sessionUser && isStaffRole(applyCeoBootstrap(sessionUser).platformRole));
+      } catch {
+        isStaff = false;
+      }
       const ownsShop = state.shops.some(
         (s) => s.businessId === order.businessId && s.ownerUserId === sessionUserId
       );
@@ -129,7 +137,7 @@ export async function POST(request: Request) {
       const isAssignedDriver =
         !!assignedDriverUserId && assignedDriverUserId === sessionUserId;
 
-      if ((phase === 'paid' || phase === 'cash-fee') && !isCustomer && !ownsShop) {
+      if ((phase === 'paid' || phase === 'cash-fee') && !isCustomer && !ownsShop && !isStaff) {
         return Response.json(
           { ok: false, code: 'AUTH', message: 'Sem permissão para creditar este pedido.' },
           { status: 403 }

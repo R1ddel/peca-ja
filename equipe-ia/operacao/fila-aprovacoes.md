@@ -19,6 +19,26 @@ Responda: APROVO / NÃO APROVO / AJUSTE: ...
 ## Pendentes
 
 ```
+[URGÊNCIA: alta] [AGENTE: DevOps]
+O QUE QUER FAZER:
+No Railway (API), setar RESEND_API_KEY + RESET_MAIL_FROM=Peça Já <nao-responda@pecajaa.com> (domínio verificado no Resend) e redeploy da API. Sem isso o “esqueci a senha” responde OK e não manda e-mail.
+
+POR QUÊ:
+Entrada do app: recuperação de senha está quebrada em produção (código não chega).
+
+RISCO / CUSTO:
+Baixo. Conta Resend + DNS do domínio. Sem custo alto no free tier.
+
+RECOMENDAÇÃO:
+APROVO. Confirmar domínio pecajaa.com (ou o de envio) verificado no painel Resend antes do redeploy.
+
+PRAZO PARA DECIDIR:
+Hoje — bloqueia login recuperável.
+
+Responda: APROVO / NÃO APROVO / AJUSTE: ...
+```
+
+```
 [URGÊNCIA: alta] [AGENTE: Criativo]
 O QUE QUER FAZER:
 Publicar o carrossel guia cadastro lojista (`pecaja-guia-00` a `06`), com a legenda do LEGENDAS. Sem anúncio pago.

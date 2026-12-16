@@ -184,7 +184,7 @@ export async function POST(request: Request) {
           message:
             maxPerDay === 1
               ? 'Você já fez o saque de hoje. Tente novamente amanhã.'
-              : `Limite de ${maxPerDay} saques por dia atingido.`,
+              : `Limite de ${maxPerDay} saques por dia atingido. Tente amanhã.`,
         },
         { status: 400 }
       );
@@ -207,7 +207,9 @@ export async function POST(request: Request) {
     }
 
     const mode = (process.env.MP_PAYOUT_MODE || 'live').trim().toLowerCase();
-    if (mode !== 'simulate' && !isMercadoPagoConfigured()) {
+    const manualMode = mode === 'manual';
+
+    if (!manualMode && mode !== 'simulate' && !isMercadoPagoConfigured()) {
       return Response.json(
         {
           ok: false,
@@ -236,16 +238,137 @@ export async function POST(request: Request) {
       });
     }
 
-    const result = await createPixPayout({
-      amount,
-      pixKey,
-      pixKeyType,
-      holderName,
-      document,
-      externalReference: entryId,
-      description: `Peça Já · Saque ${label}`.slice(0, 230),
-      idempotencyKey: `wd-${ownerType}-${ownerId}-${entryId}`,
-    });
+    // Modo manual: fila pra ops mandar Pix (Payouts MP ainda não liberado).
+    if (manualMode) {
+      await mutatePlatformState((s) => {
+        if (findWithdrawByEntryId(s, entryId)) {
+          return { state: s, result: { ok: true as const } };
+        }
+        const manual = {
+          id: entryId,
+          ownerType,
+          ownerId,
+          amount,
+          pixKey,
+          pixKeyType,
+          holderName,
+          document,
+          label: String(label || ownerId),
+          status: 'pending' as const,
+          createdAt: new Date().toISOString(),
+        };
+        return {
+          state: {
+            ...s,
+            ledger: [
+              ...s.ledger,
+              {
+                id: entryId,
+                ownerType,
+                ownerId,
+                kind: 'withdraw' as const,
+                amount,
+                note: `Saque manual pendente ${entryId}`,
+                createdAt: new Date().toISOString(),
+              },
+            ],
+            manualWithdrawals: [...(s.manualWithdrawals || []), manual],
+          },
+          result: { ok: true as const },
+        };
+      });
+
+      return Response.json({
+        ok: true,
+        entryId,
+        businessId: businessId || null,
+        driverId: isDriver ? ownerId : null,
+        applicationId: body.applicationId ?? null,
+        amount,
+        ownerType,
+        payoutId: entryId,
+        status: 'pending' as const,
+        manual: true,
+        message:
+          'Saque na fila. A Peça Já vai enviar o Pix pra chave cadastrada em breve.',
+      });
+    }
+
+    let result;
+    try {
+      result = await createPixPayout({
+        amount,
+        pixKey,
+        pixKeyType,
+        holderName,
+        document,
+        externalReference: entryId,
+        description: `Peça Já · Saque ${label}`.slice(0, 230),
+        idempotencyKey: `wd-${ownerType}-${ownerId}-${entryId}`,
+      });
+    } catch (err: any) {
+      const code = String(err?.body?.code || err?.code || '');
+      const unauthorized =
+        err?.status === 403 ||
+        code.includes('UNAUTHORIZED') ||
+        code.includes('PA_UNAUTHORIZED');
+      if (!unauthorized) throw err;
+
+      // Fallback automático se MP negar Payouts: mesma fila manual.
+      await mutatePlatformState((s) => {
+        if (findWithdrawByEntryId(s, entryId)) {
+          return { state: s, result: { ok: true as const } };
+        }
+        const manual = {
+          id: entryId,
+          ownerType,
+          ownerId,
+          amount,
+          pixKey,
+          pixKeyType,
+          holderName,
+          document,
+          label: String(label || ownerId),
+          status: 'pending' as const,
+          createdAt: new Date().toISOString(),
+          note: 'Fallback: MP Payouts UNAUTHORIZED',
+        };
+        return {
+          state: {
+            ...s,
+            ledger: [
+              ...s.ledger,
+              {
+                id: entryId,
+                ownerType,
+                ownerId,
+                kind: 'withdraw' as const,
+                amount,
+                note: `Saque manual pendente ${entryId}`,
+                createdAt: new Date().toISOString(),
+              },
+            ],
+            manualWithdrawals: [...(s.manualWithdrawals || []), manual],
+          },
+          result: { ok: true as const },
+        };
+      });
+
+      return Response.json({
+        ok: true,
+        entryId,
+        businessId: businessId || null,
+        driverId: isDriver ? ownerId : null,
+        applicationId: body.applicationId ?? null,
+        amount,
+        ownerType,
+        payoutId: entryId,
+        status: 'pending' as const,
+        manual: true,
+        message:
+          'Saque na fila. A Peça Já vai enviar o Pix pra chave cadastrada em breve.',
+      });
+    }
 
     if (result.status === 'failed') {
       return Response.json(

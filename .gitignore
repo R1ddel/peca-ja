@@ -64,3 +64,6 @@ pecaja-expo-qr.png
 # mockups / lixo local (não entra no app)
 tmp-mockups/
 .easignore.bak
+
+# Catálogo de teste local (29 lojas) — não versionar
+data/testCatalog29.ts

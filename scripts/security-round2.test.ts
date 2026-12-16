@@ -139,12 +139,15 @@ await test('P1-7 GET fleet 60/min → 61ª 429', () => {
   assert.equal(checkRateLimit(req, 'fleet-get', 60, 60_000).ok, false);
 });
 
-await test('P2-12 health sem token só {ok:true}', async () => {
+await test('P2-12 health sem token só ok + flag de mail (sem PII)', async () => {
   const health = await handlePlatformAction({ action: 'health' });
-  assert.deepEqual(health, { ok: true });
+  assert.equal(health.ok, true);
+  assert.equal(typeof health.resetMailConfigured, 'boolean');
   assert.equal('service' in health, false);
   assert.equal('persistence' in health, false);
   assert.equal('time' in health, false);
+  assert.equal('token' in health, false);
+  assert.equal('users' in health, false);
 });
 
 await test('P0-1/P0-2 reset nunca devolve token nem exists', async () => {

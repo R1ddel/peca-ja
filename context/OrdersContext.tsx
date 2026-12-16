@@ -19,7 +19,13 @@ import {
   backfillShopOrderNumbers,
   nextShopOrderNumber,
 } from '@/utils/merchantOrderNumber';
-import { creditOrderToWallet, debitCashFeeFromWallet, returnCashFeeToWallet, reverseOrderCredit } from '@/utils/merchantWallet';
+import {
+  creditOrderToWallet,
+  debitCashFeeFromWallet,
+  returnCashFeeToWallet,
+  reverseOrderCredit,
+  settleMerchantWalletAfterGatewaySplit,
+} from '@/utils/merchantWallet';
 import { requestPaymentRefund } from '@/services/paymentRefund';
 import {
   cancelChatNotice,
@@ -27,7 +33,10 @@ import {
   orderNeedsGatewayRefund,
   refundStatusWithoutGateway,
 } from '@/utils/orderRefund';
-import { creditDeliveryToDriverWallet } from '@/utils/driverWallet';
+import {
+  creditDeliveryToDriverWallet,
+  settleDriverWalletAfterGatewaySplit,
+} from '@/utils/driverWallet';
 import { appendSystemMessage, ensureWelcomeMessages } from '@/services/orderChat';
 import {
   canFlagOrReplaceLine,
@@ -41,6 +50,7 @@ import {
   computeFairDispatchPatches,
   driverHasActiveJob,
   isOfferActive,
+  listDispatchQueue,
 } from '@/utils/driverDispatch';
 import { buildFairDispatchDemoOrders } from '@/utils/seedFairDispatchDemo';
 import {
@@ -229,7 +239,11 @@ function ensureOrderGeo(order: Order): Order {
   };
 }
 
-function ensureCodes(order: Order): Order {
+/**
+ * No load/sync: completa só o que faltar sem inventar código de RETIRADA.
+ * Inventar pickup em espelho da loja/motoboy era a causa do “código inválido”.
+ */
+function stabilizeCodes(order: Order): Order {
   const withGeo = ensureOrderGeo(order);
   if (
     withGeo.pickupCode &&
@@ -238,14 +252,31 @@ function ensureCodes(order: Order): Order {
   ) {
     return withGeo;
   }
+  if (!withGeo.pickupCode) return withGeo;
+
+  const { deliveryCode } = generateOrderVerificationCodes();
+  const nextDelivery =
+    withGeo.deliveryCode && withGeo.deliveryCode !== withGeo.pickupCode
+      ? withGeo.deliveryCode
+      : deliveryCode === withGeo.pickupCode
+        ? withGeo.pickupCode === '9999'
+          ? '1000'
+          : String(Number(withGeo.pickupCode) + 1).padStart(4, '0')
+        : deliveryCode;
+  return { ...withGeo, deliveryCode: nextDelivery };
+}
+
+/** No create / claim local: pode gerar o par se ainda não existir. */
+function ensureCodes(order: Order): Order {
+  const stable = stabilizeCodes(order);
+  if (stable.pickupCode) return stable;
   const { pickupCode, deliveryCode } = generateOrderVerificationCodes();
   return {
-    ...withGeo,
-    pickupCode: withGeo.pickupCode || pickupCode,
+    ...stable,
+    pickupCode,
     deliveryCode:
-      withGeo.deliveryCode &&
-      withGeo.deliveryCode !== (withGeo.pickupCode || pickupCode)
-        ? withGeo.deliveryCode
+      stable.deliveryCode && stable.deliveryCode !== pickupCode
+        ? stable.deliveryCode
         : deliveryCode,
   };
 }
@@ -303,7 +334,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
   const applyRemoteOrders = useCallback((remote: Order[]) => {
     if (!remote.length) return;
     setOrders((prev) => {
-      const merged = mergeOrdersPreferNewer(prev, remote.map(ensureCodes));
+      const merged = mergeOrdersPreferNewer(prev, remote.map(stabilizeCodes));
       const next = backfillShopOrderNumbers(merged);
       if (next.length !== prev.length) return next;
       const prevById = new Map(prev.map((o) => [o.id, o]));
@@ -403,13 +434,13 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       let list: Order[] = [];
       if (stored) {
         const parsed = JSON.parse(stored) as Order[];
-        list = Array.isArray(parsed) ? parsed.map(ensureCodes) : [];
+        list = Array.isArray(parsed) ? parsed.map(stabilizeCodes) : [];
       }
       const remote = await withPlatformToken((token) => platformListOrders({ token }));
       if (remote?.ok) {
         const remoteOrders = asPlatformOrders(remote);
         if (remoteOrders.length) {
-          list = mergeOrdersPreferNewer(list, remoteOrders.map(ensureCodes));
+          list = mergeOrdersPreferNewer(list, remoteOrders.map(stabilizeCodes));
         }
       }
       setOrders(backfillShopOrderNumbers(list));
@@ -727,23 +758,22 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
   const confirmPickupByCode = useCallback(
     (orderId: string, code: string): VerifyResult => {
       const typed = normalizeCodeInput(code);
-      const current = orders.find((o) => o.id === orderId);
+      const current = ordersRef.current.find((o) => o.id === orderId);
       if (!current) return { ok: false, error: 'Pedido não encontrado.' };
-      const order = ensureCodes(current);
 
-      if (order.status === 'cancelado') {
+      if (current.status === 'cancelado') {
         return { ok: false, error: 'Pedido cancelado.' };
       }
-      if (order.pickupVerifiedAt || order.status === 'saiu_entrega' || order.status === 'entregue') {
+      if (current.pickupVerifiedAt || current.status === 'saiu_entrega' || current.status === 'entregue') {
         return { ok: false, error: 'Retirada já confirmada.' };
       }
-      if (order.status !== 'preparando') {
+      if (current.status !== 'preparando') {
         return {
           ok: false,
           error: 'Aguarde o pedido ficar pronto no comércio para liberar a retirada.',
         };
       }
-      if (!order.kitchenReadyAt) {
+      if (!current.kitchenReadyAt) {
         return {
           ok: false,
           error: 'Marque o pedido como pronto na cozinha antes de liberar a retirada.',
@@ -752,9 +782,33 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       if (typed.length !== 4) {
         return { ok: false, error: 'Digite o código de 4 dígitos do entregador.' };
       }
-      if (typed !== order.pickupCode) {
-        return { ok: false, error: 'Código de retirada inválido.' };
+
+      const expected = normalizeCodeInput(current.pickupCode || '');
+      // Loja sem código local (sync antigo) + motoboy já designado: grava o digitado.
+      const canAdoptTyped =
+        !expected &&
+        typed.length === 4 &&
+        !!current.driverId &&
+        !!current.kitchenReadyAt;
+      if (expected && expected !== typed && !canAdoptTyped) {
+        return {
+          ok: false,
+          error:
+            'Código de retirada inválido. Peça o motoboy para atualizar a tela (código de 4 dígitos).',
+        };
       }
+      if (!expected && !canAdoptTyped) {
+        return {
+          ok: false,
+          error:
+            'Código de retirada ainda não sincronizou. Atualize a tela da loja e do motoboy.',
+        };
+      }
+
+      const order = ensureCodes({
+        ...current,
+        pickupCode: expected || typed,
+      });
 
       const next: Order = {
         ...order,
@@ -772,7 +826,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       void syncFleet({ force: true, extraOrders: [next] });
       return { ok: true, order: next };
     },
-    [orders, syncFleet]
+    [syncFleet]
   );
 
   const markOrderPreparing = useCallback(
@@ -1095,7 +1149,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
   const confirmDeliveryByCode = useCallback(
     async (orderId: string, code: string): Promise<DeliveryVerifyResult> => {
       const typed = normalizeCodeInput(code);
-      const current = orders.find((o) => o.id === orderId);
+      const current = ordersRef.current.find((o) => o.id === orderId);
       if (!current) return { ok: false, error: 'Pedido não encontrado.' };
       const order = ensureCodes(current);
 
@@ -1130,8 +1184,6 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
         businessName: next.businessName,
         status: next.status,
       }).catch(() => {});
-      creditOrderToWallet(next).catch(() => {});
-      creditDeliveryToDriverWallet(next).catch(() => {});
 
       let booked: Order =
         user?.id && !next.driverPlatformUserId
@@ -1144,6 +1196,25 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
           setOrders((prev) => prev.map((o) => (o.id === orderId ? booked : o)));
         }
       }
+
+      // Carteira local: se o MP já mandou o Pix, debita na hora (sem saldo “disponível”).
+      const merchantAuto =
+        booked.gatewaySplit?.merchantStatus === 'paid' ||
+        booked.gatewaySplit?.merchantStatus === 'pending';
+      const driverAuto =
+        booked.gatewaySplit?.driverStatus === 'paid' ||
+        booked.gatewaySplit?.driverStatus === 'pending';
+      if (merchantAuto && booked.gatewaySplit) {
+        await settleMerchantWalletAfterGatewaySplit(booked, booked.gatewaySplit).catch(() => {});
+      } else {
+        await creditOrderToWallet(booked).catch(() => {});
+      }
+      if (driverAuto && booked.gatewaySplit) {
+        await settleDriverWalletAfterGatewaySplit(booked, booked.gatewaySplit).catch(() => {});
+      } else {
+        await creditDeliveryToDriverWallet(booked).catch(() => {});
+      }
+
       const booksMerchantLedger =
         booked.paymentProvider !== 'offline' && (booked.establishmentAmount ?? 0) > 0;
       if (booksMerchantLedger) {
@@ -1167,7 +1238,8 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       }
       void syncFleet({ force: true, extraOrders: [booked] });
 
-      if (booked.driverId && booked.driverAmount) {
+      const freightAmt = Number(booked.driverAmount ?? booked.deliveryFee ?? 0);
+      if (booked.driverId && freightAmt >= 0.01) {
         const stamped =
           user?.id && !booked.driverPlatformUserId
             ? { ...booked, driverPlatformUserId: user.id }
@@ -1189,7 +1261,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       void withPlatformToken((token) => platformUpsertOrder(booked, token));
       return { ok: true, order: booked, freightCloud: 'none' };
     },
-    [orders, syncFleet, user?.id]
+    [syncFleet, user?.id]
   );
 
   const assignDriverToOrder = useCallback(
@@ -1387,6 +1459,18 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       setFleetOnline(true);
       if (remote.persistence) setFleetPersistence(remote.persistence);
       applyRemoteOrders(remote.orders);
+      // Frota na nuvem pode estar online sem entregador autenticado/heartbeat —
+      // nesse caso o pedido fica na fila sem oferta. Completa com dispatch local.
+      const merged = mergeOrdersPreferNewer(ordersRef.current, remote.orders);
+      const waiting = listDispatchQueue(merged).filter((o) => !isOfferActive(o));
+      if (waiting.length) {
+        const patches = await computeFairDispatchPatches(merged);
+        if (patches.length) {
+          const next = applyDispatchPatches(merged, patches);
+          setOrders(next);
+          void syncFleet({ force: true, runDispatch: false, extraOrders: next });
+        }
+      }
       return;
     }
     setFleetOnline(false);
@@ -1394,7 +1478,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
     const patches = await computeFairDispatchPatches(snapshot);
     if (!patches.length) return;
     setOrders((prev) => applyDispatchPatches(prev, patches));
-  }, [applyRemoteOrders]);
+  }, [applyRemoteOrders, syncFleet]);
 
   const declineDriverOffer = useCallback(
     async (orderId: string, driverId: string): Promise<VerifyResult> => {

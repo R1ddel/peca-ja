@@ -28,23 +28,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Constants from 'expo-constants';
 import { theme } from '@/constants/theme';
 import {
-  LOYALTY_TIERS,
-  REWARDS,
-  calcPointsFromOrders,
   getFavoriteBusiness,
-  getNextTier,
-  getProgressToNext,
-  getTierForPoints,
   getDeliveredOrders,
 } from '@/constants/loyalty';
 import { getBusinessById } from '@/data/businesses';
 import { getBusinessLogoSource } from '@/utils/businessLogos';
 import { useRequireAuth } from '@/hooks/useRequireAuth';
-import { useHomeCatalogLayout } from '@/hooks/useHomeCatalogLayout';
-import {
-  HOME_CATALOG_LAYOUT_LABELS,
-  type HomeCatalogLayout,
-} from '@/utils/homeCatalogLayout';
 import { confirmReloadApp, reloadApp } from '@/utils/reloadApp';
 import {
   abandonMerchantApplication,
@@ -53,12 +42,6 @@ import {
   resolveMerchantApplication,
   type MerchantApplication,
 } from '@/utils/partners';
-import {
-  activateRewardBenefit,
-  loadBonusPoints,
-  loadRewardsStore,
-  saveRewardsStore,
-} from '@/utils/rewards';
 import {
   DEMO_LOCATIONS,
   DemoLocationId,
@@ -79,7 +62,6 @@ export default function ProfileScreen() {
   const topInset = Math.max(insets.top, Constants.statusBarHeight ?? 0);
   const { user, logout, updateProfile, cloudAuth } = useAuth();
   const { myOrders } = useOrders();
-  const { layout: homeLayout, setHomeCatalogLayout } = useHomeCatalogLayout();
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(user?.name ?? '');
   const [phone, setPhone] = useState(user?.phone ?? '');
@@ -91,20 +73,12 @@ export default function ProfileScreen() {
   const [photoPreview, setPhotoPreview] = useState(false);
   /** Alert.alert com botões falha no web / alguns Android — menu próprio. */
   const [photoMenu, setPhotoMenu] = useState<'profile' | 'cover' | null>(null);
-  const [claimed, setClaimed] = useState<string[]>([]);
-  const [availablePoints, setAvailablePoints] = useState(0);
-  const [bonusPoints, setBonusPoints] = useState(0);
   const [demoLocationId, setDemoLocationId] = useState<DemoLocationId | null>(null);
   const [merchantApp, setMerchantApp] = useState<MerchantApplication | null>(null);
   const previewOpacity = useRef(new Animated.Value(0)).current;
   const previewScale = useRef(new Animated.Value(0.86)).current;
 
   const delivered = useMemo(() => getDeliveredOrders(myOrders), [myOrders]);
-  const lifetimePoints = useMemo(() => calcPointsFromOrders(myOrders), [myOrders]);
-  const tierKey = getTierForPoints(lifetimePoints + bonusPoints);
-  const tier = LOYALTY_TIERS[tierKey];
-  const nextTier = getNextTier(lifetimePoints + bonusPoints);
-  const progress = getProgressToNext(lifetimePoints + bonusPoints);
   const favorite = useMemo(() => getFavoriteBusiness(myOrders), [myOrders]);
   const demoLocationLabel = demoLocationId
     ? DEMO_LOCATIONS[demoLocationId].city
@@ -164,20 +138,6 @@ export default function ProfileScreen() {
     }, [user?.email])
   );
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const store = await loadRewardsStore();
-        const bonus = await loadBonusPoints();
-        setClaimed(store.claimed);
-        setBonusPoints(bonus);
-        setAvailablePoints(Math.max(0, lifetimePoints + bonus - store.spentPoints));
-      } catch {
-        setAvailablePoints(lifetimePoints);
-      }
-    })();
-  }, [lifetimePoints]);
-
   async function applyDemoLocation(id: DemoLocationId | null) {
     await setDemoLocation(id);
     setDemoLocationId(id);
@@ -212,10 +172,6 @@ export default function ProfileScreen() {
         { text: 'Cancelar', style: 'cancel' },
       ]
     );
-  }
-
-  async function persistRewards(nextClaimed: string[], spentPoints: number) {
-    await saveRewardsStore({ claimed: nextClaimed, spentPoints });
   }
 
   async function handleSave() {
@@ -409,42 +365,6 @@ export default function ProfileScreen() {
     await updateProfile({ coverUrl: null });
   }
 
-  function claimReward(rewardId: string, cost: number, title: string) {
-    if (claimed.includes(rewardId)) {
-      Alert.alert('Já resgatado', 'Você já pegou essa recompensa.');
-      return;
-    }
-    if (availablePoints < cost) {
-      Alert.alert(
-        'Pontos insuficientes',
-        `Faltam ${cost - availablePoints} pontos para resgatar "${title}".`
-      );
-      return;
-    }
-
-    Alert.alert('Resgatar recompensa', `Usar ${cost} pts em "${title}"?`, [
-      { text: 'Cancelar', style: 'cancel' },
-      {
-        text: 'Resgatar',
-        onPress: async () => {
-          const nextClaimed = [...claimed, rewardId];
-          const spent = lifetimePoints + bonusPoints - (availablePoints - cost);
-          setClaimed(nextClaimed);
-          setAvailablePoints((p) => p - cost);
-          await persistRewards(nextClaimed, spent);
-          await activateRewardBenefit(rewardId);
-          const tip =
-            rewardId === 'frete'
-              ? ' Frete grátis será aplicado no próximo pedido (acima de R$ 25).'
-              : rewardId === 'desconto10'
-                ? ' Desconto de 10% (máx. R$ 15) no próximo pedido.'
-                : '';
-          Alert.alert('Pronto!', `"${title}" foi adicionada à sua conta.${tip}`);
-        },
-      },
-    ]);
-  }
-
   return (
     <View style={styles.screen}>
       <Tabs.Screen options={{ headerShown: false }} />
@@ -484,7 +404,7 @@ export default function ProfileScreen() {
 
             <View style={styles.avatarDock} pointerEvents="box-none">
               <TouchableOpacity
-                style={[styles.avatar, styles.coverAvatar, { borderColor: tier.color }]}
+                style={[styles.avatar, styles.coverAvatar, { borderColor: theme.colors.primary }]}
                 onPress={openPhotoPreview}
                 activeOpacity={0.85}
                 disabled={photoLoading}
@@ -533,42 +453,7 @@ export default function ProfileScreen() {
               </TouchableOpacity>
             )}
 
-            <View style={[styles.tierBadge, { backgroundColor: tier.color + '22' }]}>
-              <Ionicons name={tier.icon as keyof typeof Ionicons.glyphMap} size={16} color={tier.color} />
-              <Text style={[styles.tierText, { color: tier.color }]}>Nível {tier.label}</Text>
-            </View>
           </View>
-        </View>
-      </FadeInUp>
-
-      <FadeInUp delay={100}>
-        <View style={styles.loyaltyCard}>
-          <View style={styles.loyaltyTop}>
-            <View>
-              <Text style={styles.loyaltyLabel}>Clube Peça Já</Text>
-              <Text style={styles.loyaltyPoints}>{availablePoints} pts disponíveis</Text>
-            </View>
-            <View style={styles.lifetimeBox}>
-              <Text style={styles.lifetimeNumber}>{lifetimePoints}</Text>
-              <Text style={styles.lifetimeLabel}>pts totais</Text>
-            </View>
-          </View>
-
-          <Text style={styles.perkText}>{tier.perk}</Text>
-
-          <View style={styles.progressTrack}>
-            <View
-              style={[
-                styles.progressFill,
-                { width: `${Math.round(progress * 100)}%`, backgroundColor: tier.color },
-              ]}
-            />
-          </View>
-          <Text style={styles.progressHint}>
-            {nextTier
-              ? `Faltam ${nextTier.needed} pts para ${LOYALTY_TIERS[nextTier.tier].label}`
-              : 'Você chegou ao topo Diamante. Manda ver!'}
-          </Text>
         </View>
       </FadeInUp>
 
@@ -623,8 +508,11 @@ export default function ProfileScreen() {
           <View style={styles.statsGrid}>
             <StatCard icon="receipt-outline" label="Pedidos" value={String(myOrders.length)} />
             <StatCard icon="checkmark-done-outline" label="Entregues" value={String(delivered.length)} />
-            <StatCard icon="star-outline" label="Pts disponíveis" value={String(availablePoints)} />
-            <StatCard icon="trophy-outline" label="Pts totais" value={String(lifetimePoints)} />
+            <StatCard
+              icon="heart-outline"
+              label="Favorito"
+              value={favorite ? String(favorite.count) : '—'}
+            />
           </View>
 
           {favorite ? (
@@ -649,9 +537,7 @@ export default function ProfileScreen() {
             </View>
           ) : (
             <View style={styles.emptyActivity}>
-              <Text style={styles.emptyActivityText}>
-                Faça seu primeiro pedido entregue para liberar o painel completo.
-              </Text>
+              <Text style={styles.emptyActivityText}>Nenhum pedido entregue ainda.</Text>
               <TouchableOpacity onPress={() => router.push('/(tabs)')} activeOpacity={0.85}>
                 <Text style={styles.emptyLink}>Explorar comércios</Text>
               </TouchableOpacity>
@@ -660,67 +546,7 @@ export default function ProfileScreen() {
         </View>
       </FadeInUp>
 
-      <FadeInUp delay={220}>
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Recompensas</Text>
-          <Text style={styles.sectionSub}>Troque pontos por benefícios no app</Text>
-          {REWARDS.map((reward) => {
-            const done = claimed.includes(reward.id);
-            const canClaim = availablePoints >= reward.cost && !done;
-            return (
-              <TouchableOpacity
-                key={reward.id}
-                style={[styles.rewardCard, done && styles.rewardCardDone]}
-                activeOpacity={0.85}
-                onPress={() => claimReward(reward.id, reward.cost, reward.title)}
-              >
-                <View style={[styles.rewardIcon, done && styles.rewardIconDone]}>
-                  <Ionicons
-                    name={(done ? 'checkmark' : reward.icon) as keyof typeof Ionicons.glyphMap}
-                    size={22}
-                    color={done ? theme.colors.white : theme.colors.primary}
-                  />
-                </View>
-                <View style={styles.rewardInfo}>
-                  <Text style={styles.rewardTitle}>{reward.title}</Text>
-                  <Text style={styles.rewardDesc}>{reward.description}</Text>
-                </View>
-                <View style={styles.rewardCost}>
-                  <Text style={[styles.rewardCostText, canClaim && styles.rewardCostReady]}>
-                    {done ? 'OK' : `${reward.cost} pts`}
-                  </Text>
-                </View>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      </FadeInUp>
-
       <FadeInUp delay={280}>
-        <View style={styles.section}>
-          <View style={styles.sectionTitleRow}>
-            <Text style={styles.sectionTitle}>Comunidade</Text>
-            <View style={styles.experimentalPill}>
-              <Text style={styles.experimentalPillText}>Experimental</Text>
-            </View>
-          </View>
-          <Text style={styles.sectionSub}>
-            Espaço leve para quem pede em {demoLocationLabel === 'GPS real' ? 'sua cidade' : demoLocationLabel}. Ranking e perfis ainda são demonstração —
-            o clube de pontos acima é o benefício real.
-          </Text>
-          <TouchableOpacity
-            style={styles.communityTeaser}
-            activeOpacity={0.85}
-            onPress={() => router.push('/community' as any)}
-          >
-            <Ionicons name="people-outline" size={20} color={theme.colors.primary} />
-            <Text style={styles.communityTeaserText}>Abrir comunidade</Text>
-            <Ionicons name="chevron-forward" size={18} color={theme.colors.textMuted} />
-          </TouchableOpacity>
-        </View>
-      </FadeInUp>
-
-      <FadeInUp delay={320}>
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionTitle}>Meus dados</Text>
@@ -778,37 +604,6 @@ export default function ProfileScreen() {
       </FadeInUp>
 
       <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Layout da home</Text>
-        <Text style={styles.sectionSub}>
-          Vitrine = destaque + categorias (foto de referência). Clássico = layout anterior. A troca
-          vale na hora e fica salva neste aparelho.
-        </Text>
-        <View style={styles.layoutRow}>
-          {(['vitrine', 'classic'] as HomeCatalogLayout[]).map((id) => {
-            const on = homeLayout === id;
-            return (
-              <TouchableOpacity
-                key={id}
-                style={[styles.layoutChip, on && styles.layoutChipOn]}
-                activeOpacity={0.85}
-                onPress={() => void setHomeCatalogLayout(id)}
-              >
-                <Ionicons
-                  name={id === 'vitrine' ? 'grid-outline' : 'list-outline'}
-                  size={16}
-                  color={on ? theme.colors.white : theme.colors.primary}
-                />
-                <Text style={[styles.layoutChipText, on && styles.layoutChipTextOn]}>
-                  {id === 'vitrine' ? 'Vitrine' : 'Clássico'}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-        <Text style={styles.layoutHint}>{HOME_CATALOG_LAYOUT_LABELS[homeLayout]}</Text>
-      </View>
-
-      <View style={styles.section}>
         <Text style={styles.sectionTitle}>Conta</Text>
         <MenuItem
           icon="heart-outline"
@@ -854,9 +649,6 @@ export default function ProfileScreen() {
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Parcerias</Text>
-        <Text style={styles.sectionSub}>
-          Quer entregar ou cadastrar um comércio? Escolha abaixo. Se você só pede pelo app, pode ignorar esta seção.
-        </Text>
         <MenuItem
           icon="briefcase-outline"
           label="Seja parceiro comerciante"

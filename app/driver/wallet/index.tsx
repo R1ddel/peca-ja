@@ -27,6 +27,7 @@ import {
   syncDriverWalletFromOrders,
 } from '@/utils/driverWallet';
 import { executeDriverWithdraw } from '@/services/driverWithdraw';
+import { requestDriverLedgerCredit } from '@/services/orderLedgerClient';
 import { platformLedgerList } from '@/services/platformClient';
 import { getPlatformToken } from '@/services/platformSession';
 import { formatPrice } from '@/data/businesses';
@@ -61,6 +62,23 @@ export default function DriverWalletScreen() {
       user.email.trim().toLowerCase() === app.email.trim().toLowerCase();
     setAccountMatches(sameAccount);
     if (token && user?.id && sameAccount) {
+      // Backfill: entregas no extrato local que ainda não entraram no ledger da nuvem.
+      const mine = orders.filter(
+        (o) =>
+          o.driverId === id &&
+          o.status === 'entregue' &&
+          Number(o.driverAmount ?? o.deliveryFee ?? 0) >= 0.01
+      );
+      for (const o of mine.slice(0, 8)) {
+        const stamped =
+          user.id && !o.driverPlatformUserId
+            ? { ...o, driverPlatformUserId: user.id }
+            : o;
+        const credit = await requestDriverLedgerCredit(stamped);
+        if (!credit.ok && credit.code !== 'AUTH') {
+          console.warn('[wallet] backfill frete', o.id, credit.code, credit.message);
+        }
+      }
       const led = await platformLedgerList('driver', user.id, token);
       if (led?.ok && typeof (led as any).balance === 'number') {
         setLedgerBalance((led as any).balance);
@@ -189,6 +207,12 @@ export default function DriverWalletScreen() {
               <Text style={styles.heroVal}>{formatPrice(bal)}</Text>
               {ledgerBalance != null ? (
                 <Text style={styles.heroStat}>Ledger nuvem {formatPrice(ledgerBalance)}</Text>
+              ) : null}
+              {ledgerBalance != null && localBal >= 0.01 && ledgerBalance + 0.009 < localBal ? (
+                <Text style={[styles.heroStat, { marginTop: 6 }]}>
+                  Extrato local {formatPrice(localBal)} · saque usa só o que está na nuvem. Puxe para
+                  atualizar; se continuar 0, a entrega ainda não creditou — abra de novo esta tela.
+                </Text>
               ) : null}
               <View style={styles.heroStats}>
                 <Text style={styles.heroStat}>Ganho {formatPrice(earned)}</Text>

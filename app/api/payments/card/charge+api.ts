@@ -1,8 +1,10 @@
 import {
   buildSplit,
+  createCardOrder,
   isMercadoPagoConfigured,
   mapMpStatusToPix,
   mpFetch,
+  useOrdersApi,
 } from '@/services/mercadopagoServer';
 import { isPixTestMode, resolvePixChargeAmount } from '@/constants/pixTest';
 import {
@@ -549,6 +551,95 @@ export async function POST(request: Request) {
       body.customerEmail && body.customerEmail.includes('@')
         ? body.customerEmail
         : 'cliente@pecaja.app';
+    const firstName = (body.customerName || 'Cliente').trim().split(/\s+/)[0] || 'Cliente';
+    const description = isSubscription
+      ? `Peça Já · Assinatura ${body.businessName}`.slice(0, 230)
+      : `Peça Já · ${body.businessName}`.slice(0, 230);
+    const cardMeta = isSubscription
+      ? {
+          order_draft_id: body.orderDraftId,
+          business_id: body.businessId,
+          business_name: body.businessName,
+          application_id: subscriptionApplicationId,
+          plan: subscriptionPlan,
+          purpose: 'subscription',
+          source: 'peca-ja-card',
+          last4,
+          settlement_mode: 'platform_direct',
+        }
+      : {
+          order_draft_id: body.orderDraftId,
+          business_id: body.businessId,
+          source: 'peca-ja-card',
+          last4,
+          settlement_mode: (settlementPublic as any).mode,
+          settlement_application_fee: (settlementPublic as any).applicationFee,
+          cash_fee_debt_recovery: (settlementPublic as any).cashFeeDebtRecovery ?? 0,
+          merchant_paid_via_mp: (settlementPublic as any).merchantPaidViaMp,
+          driver_via_ledger: (settlementPublic as any).driverViaLedger,
+        };
+
+    const preferOrders =
+      useOrdersApi() &&
+      (isSubscription ||
+        ((settlementPublic as any).mode !== 'marketplace_split' && !sellerToken));
+    const paymentType =
+      body.kind === 'debit' ? ('debit_card' as const) : ('credit_card' as const);
+
+    if (preferOrders) {
+      const created = await createCardOrder({
+        amount: chargeAmount,
+        description,
+        externalReference: String(body.orderDraftId),
+        payerEmail: email,
+        payerFirstName: firstName,
+        idempotencyKey: `card-ord-${body.orderDraftId}-${Date.now()}`,
+        cardToken: tokenId,
+        paymentMethodId,
+        paymentType,
+        installments: 1,
+        metadata: cardMeta,
+      });
+
+      if (created.status === 'failed') {
+        return Response.json(
+          {
+            ok: false,
+            code: 'REJECTED',
+            message: 'Pagamento recusado pelo banco.',
+          },
+          { status: 402 }
+        );
+      }
+
+      await persistSubscriptionIfPaid({
+        mpPaymentId: created.id,
+        status: created.status,
+        paidAt: created.paidAt,
+      });
+
+      return Response.json({
+        ok: true,
+        charge: {
+          id: created.id,
+          status: created.status,
+          amount: chargeAmount,
+          split: { ...split, customerTotal: chargeAmount },
+          settlement: settlementPublic,
+          paidAt: created.paidAt,
+          mpPaymentId: created.id,
+          mpTransactionPaymentId: created.transactionPaymentId,
+          provider: 'mercadopago' as const,
+          mpStatus: created.rawStatus,
+          mpApi: 'orders' as const,
+          statusDetail: null,
+          orderDraftId: body.orderDraftId,
+          businessId: body.businessId,
+          businessName: body.businessName,
+          purpose: isSubscription ? 'subscription' : 'order',
+        },
+      });
+    }
 
     const payment = await mpFetch('/v1/payments', {
       method: 'POST',
@@ -559,9 +650,7 @@ export async function POST(request: Request) {
       body: JSON.stringify({
         transaction_amount: Number(chargeAmount.toFixed(2)),
         token: tokenId,
-        description: isSubscription
-          ? `Peça Já · Assinatura ${body.businessName}`.slice(0, 230)
-          : `Peça Já · ${body.businessName}`.slice(0, 230),
+        description,
         installments: 1,
         capture: true,
         binary_mode: true,
@@ -573,29 +662,7 @@ export async function POST(request: Request) {
         },
         external_reference: body.orderDraftId,
         ...(isSubscription ? {} : mpExtra),
-        metadata: isSubscription
-          ? {
-              order_draft_id: body.orderDraftId,
-              business_id: body.businessId,
-              business_name: body.businessName,
-              application_id: subscriptionApplicationId,
-              plan: subscriptionPlan,
-              purpose: 'subscription',
-              source: 'peca-ja-card',
-              last4,
-              settlement_mode: 'platform_direct',
-            }
-          : {
-              order_draft_id: body.orderDraftId,
-              business_id: body.businessId,
-              source: 'peca-ja-card',
-              last4,
-              settlement_mode: (settlementPublic as any).mode,
-              settlement_application_fee: (settlementPublic as any).applicationFee,
-              cash_fee_debt_recovery: (settlementPublic as any).cashFeeDebtRecovery ?? 0,
-              merchant_paid_via_mp: (settlementPublic as any).merchantPaidViaMp,
-              driver_via_ledger: (settlementPublic as any).driverViaLedger,
-            },
+        metadata: cardMeta,
       }),
     });
 
@@ -637,6 +704,7 @@ export async function POST(request: Request) {
         mpPaymentId: String(payment.id),
         provider: 'mercadopago' as const,
         mpStatus: payment.status,
+        mpApi: 'payments' as const,
         statusDetail: payment.status_detail || null,
         orderDraftId: body.orderDraftId,
         businessId: body.businessId,

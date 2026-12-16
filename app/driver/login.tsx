@@ -74,15 +74,19 @@ export default function DriverLoginScreen() {
         return;
       }
 
-      const auth = await login(email.trim().toLowerCase(), password);
-      if (!auth.success) {
-        await register({
-          name: result.application.name,
-          email: result.application.email,
-          phone: result.application.phone,
-          password,
-          address: result.application.city || 'A informar',
-        });
+      try {
+        const auth = await login(email.trim().toLowerCase(), password);
+        if (!auth.success) {
+          await register({
+            name: result.application.name,
+            email: result.application.email,
+            phone: result.application.phone,
+            password,
+            address: result.application.city || 'A informar',
+          });
+        }
+      } catch {
+        // Login do app cliente é auxiliar; o painel depende da sessão do entregador.
       }
 
       await setDriverSession({
@@ -106,6 +110,12 @@ export default function DriverLoginScreen() {
         return;
       }
       router.replace('/driver' as any);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Não foi possível entrar. Confira e-mail/senha e tente de novo.';
+      setError(msg);
     } finally {
       setLoading(false);
     }

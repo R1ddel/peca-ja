@@ -18,6 +18,7 @@ export type WithdrawApiResult = {
   status?: 'pending' | 'processing' | 'paid' | 'failed';
   endToEndId?: string | null;
   simulated?: boolean;
+  manual?: boolean;
   message?: string;
   code?: string;
 };
@@ -57,6 +58,8 @@ async function postWithdraw(body: Record<string, unknown>): Promise<WithdrawApiR
     status: json.status,
     endToEndId: json.endToEndId ?? null,
     simulated: !!json.simulated,
+    manual: !!json.manual,
+    message: json.message ? String(json.message) : undefined,
   };
 }
 

@@ -96,7 +96,7 @@ export type PixCharge = {
 };
 
 export class PaymentError extends Error {
-  code: 'NETWORK' | 'GATEWAY' | 'EXPIRED' | 'UNKNOWN';
+  code: 'NETWORK' | 'GATEWAY' | 'EXPIRED' | 'AUTH' | 'UNKNOWN';
 
   constructor(message: string, code: PaymentError['code'] = 'UNKNOWN') {
     super(message);
@@ -538,6 +538,13 @@ async function createLivePixCharge(input: CreatePixChargeInput): Promise<PixChar
       throw new PaymentError(
         'Configure MP_ACCESS_TOKEN no arquivo .env e reinicie o Expo. Sem o Mercado Pago o app não consegue confirmar o Pix automaticamente (chave do banco sozinha não avisa o app).',
         'GATEWAY'
+      );
+    }
+
+    if (hit.status === 401 || data?.code === 'AUTH') {
+      throw new PaymentError(
+        'Faça login de novo (Perfil → Entrar) para pagar com Pix. A sessão precisa estar na nuvem.',
+        'AUTH'
       );
     }
 

@@ -36,7 +36,7 @@ import { formatOrderDateTime } from '@/utils/datetime';
 import { CartItem } from '@/types';
 import { CancelReasonModal } from '@/components/CancelReasonModal';
 import { OrderPersonCard } from '@/components/OrderPersonCard';
-import { customerDelayCancel, orderCancelBlockReason } from '@/utils/orderCancelWindow';
+import { orderCancelBlockReason } from '@/utils/orderCancelWindow';
 import { customerCancelAlertMessage, customerRefundBanner } from '@/utils/orderRefund';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -65,7 +65,6 @@ export default function OrderTrackingScreen() {
 
   const alreadyReviewed = order ? hasReviewedOrder(order.id) : false;
   const canCancel = order != null && !orderCancelBlockReason(order, 'customer', nowMs);
-  const delayCancel = order ? customerDelayCancel(order, nowMs) : null;
   const openIssues = order ? pendingLineIssues(order) : [];
 
   useEffect(() => {
@@ -736,7 +735,7 @@ export default function OrderTrackingScreen() {
 
         {canCancel && (
           <Button
-            title={delayCancel ? 'Cancelar e pedir reembolso' : 'Cancelar pedido'}
+            title="Cancelar pedido"
             variant="outline"
             onPress={handleCancel}
             style={{ marginTop: theme.spacing.md, borderColor: theme.colors.error }}
