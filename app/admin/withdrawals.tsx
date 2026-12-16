@@ -47,10 +47,14 @@ function fmtDate(iso?: string) {
   return iso ? new Date(iso).toLocaleString('pt-BR') : '';
 }
 
+type OwnerTab = 'driver' | 'merchant' | 'all';
+type StatusFilter = 'pending' | 'paid' | 'all';
+
 export default function AdminWithdrawalsScreen() {
   const { ok, isLoading: gateLoading, isWeb } = useAdminGate();
   const [rows, setRows] = useState<Row[]>([]);
-  const [filter, setFilter] = useState<'pending' | 'paid' | 'all'>('pending');
+  const [ownerTab, setOwnerTab] = useState<OwnerTab>('driver');
+  const [filter, setFilter] = useState<StatusFilter>('pending');
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
   const [loading, setLoading] = useState(true);
@@ -86,34 +90,55 @@ export default function AdminWithdrawalsScreen() {
     }, [ok, load])
   );
 
+  const scoped = useMemo(
+    () => (ownerTab === 'all' ? rows : rows.filter((r) => r.ownerType === ownerTab)),
+    [rows, ownerTab]
+  );
+
   const pending = useMemo(
     () =>
-      rows
+      scoped
         .filter((r) => r.status === 'pending')
         .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()),
-    [rows]
+    [scoped]
   );
   const paid = useMemo(
     () =>
-      rows
+      scoped
         .filter((r) => r.status === 'paid')
         .sort((a, b) => new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime()),
-    [rows]
+    [scoped]
   );
+
+  const pendingDrivers = rows.filter((r) => r.status === 'pending' && r.ownerType === 'driver');
+  const pendingMerchants = rows.filter((r) => r.status === 'pending' && r.ownerType === 'merchant');
   const paidToday = paid.filter((r) => isToday(r.paidAt));
   const pendingTotal = pending.reduce((s, r) => s + r.amount, 0);
   const paidTodayTotal = paidToday.reduce((s, r) => s + r.amount, 0);
+  const driverPendingTotal = pendingDrivers.reduce((s, r) => s + r.amount, 0);
+  const merchantPendingTotal = pendingMerchants.reduce((s, r) => s + r.amount, 0);
 
   /** Pago nas últimas 24h para o mesmo dono — alerta de possível duplicidade. */
   function recentPaidFor(row: Row) {
     const now = Date.now();
-    return paid.filter(
-      (p) => p.ownerId === row.ownerId && p.ownerType === row.ownerType && now - new Date(p.paidAt || 0).getTime() < DAY_MS
-    );
+    return rows
+      .filter((r) => r.status === 'paid')
+      .filter(
+        (p) =>
+          p.ownerId === row.ownerId &&
+          p.ownerType === row.ownerType &&
+          now - new Date(p.paidAt || 0).getTime() < DAY_MS
+      );
   }
 
   const visible: Row[] = filter === 'pending' ? pending : filter === 'paid' ? paid : [...pending, ...paid];
   const activeId = openId ?? pending[0]?.id ?? null;
+
+  function switchOwner(tab: OwnerTab) {
+    setOwnerTab(tab);
+    setOpenId(null);
+    resetConfirm();
+  }
 
   async function copyText(label: string, value: string) {
     try {
@@ -168,7 +193,7 @@ export default function AdminWithdrawalsScreen() {
     >
       <PageHeader
         title="Saques (Pix manual)"
-        lead="Um Pix por código. Pague sempre o card marcado como PRÓXIMO, de cima pra baixo. Depois de marcar PAGO, ele nunca mais deve ser pago."
+        lead="Separe motoboy e comércio. Em cada aba, pague o card PRÓXIMO de cima pra baixo. Um Pix por código — depois de PAGO, nunca mais."
       />
       <ErrBox message={err} />
       {msg ? (
@@ -178,26 +203,81 @@ export default function AdminWithdrawalsScreen() {
       ) : null}
 
       <View style={[hqStyles.row, { marginBottom: 12 }]}>
-        <View style={[hqStyles.card, { flex: 1, minWidth: 160 }]}>
-          <Text style={hqStyles.kpiValue}>{pending.length}</Text>
-          <Text style={hqStyles.kpiLabel}>A pagar · {formatPrice(pendingTotal)}</Text>
+        {([
+          ['driver', `Motoboys (${pendingDrivers.length})`],
+          ['merchant', `Comércios (${pendingMerchants.length})`],
+          ['all', 'Todos'],
+        ] as const).map(([k, label]) => (
+          <TouchableOpacity
+            key={k}
+            style={[
+              hqStyles.btnGhost,
+              ownerTab === k && { borderColor: hq.green, backgroundColor: hq.greenDim },
+            ]}
+            onPress={() => switchOwner(k)}
+          >
+            <Text
+              style={[
+                hqStyles.btnGhostText,
+                ownerTab === k && { color: hq.greenDark || hq.green, fontWeight: '800' },
+              ]}
+            >
+              {label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      <View style={[hqStyles.row, { marginBottom: 12 }]}>
+        <View style={[hqStyles.card, { flex: 1, minWidth: 140 }]}>
+          <Text style={hqStyles.kpiValue}>{pendingDrivers.length}</Text>
+          <Text style={hqStyles.kpiLabel}>
+            Motoboys a pagar · {formatPrice(driverPendingTotal)}
+          </Text>
         </View>
-        <View style={[hqStyles.card, { flex: 1, minWidth: 160 }]}>
+        <View style={[hqStyles.card, { flex: 1, minWidth: 140 }]}>
+          <Text style={hqStyles.kpiValue}>{pendingMerchants.length}</Text>
+          <Text style={hqStyles.kpiLabel}>
+            Comércios a pagar · {formatPrice(merchantPendingTotal)}
+          </Text>
+        </View>
+        <View style={[hqStyles.card, { flex: 1, minWidth: 140 }]}>
           <Text style={hqStyles.kpiValue}>{paidToday.length}</Text>
-          <Text style={hqStyles.kpiLabel}>Pagos hoje · {formatPrice(paidTodayTotal)}</Text>
+          <Text style={hqStyles.kpiLabel}>
+            {ownerTab === 'driver'
+              ? 'Motoboys'
+              : ownerTab === 'merchant'
+                ? 'Comércios'
+                : 'Fila'}{' '}
+            pagos hoje · {formatPrice(paidTodayTotal)}
+          </Text>
         </View>
+      </View>
+
+      <View style={[hqStyles.okBox, { marginBottom: 12 }]}>
+        <Text style={hqStyles.okText}>
+          {ownerTab === 'driver'
+            ? `Fila de MOTOBOYS · ${pending.length} pendente(s) · ${formatPrice(pendingTotal)}`
+            : ownerTab === 'merchant'
+              ? `Fila de COMÉRCIOS · ${pending.length} pendente(s) · ${formatPrice(pendingTotal)}`
+              : `Todas as filas · ${pending.length} pendente(s) · ${formatPrice(pendingTotal)}`}
+        </Text>
       </View>
 
       <View style={[hqStyles.row, { marginBottom: 12 }]}>
         {([
           ['pending', 'Pendentes'],
           ['paid', 'Já pagos'],
-          ['all', 'Todos'],
+          ['all', 'Todos os status'],
         ] as const).map(([k, label]) => (
           <TouchableOpacity
             key={k}
             style={[hqStyles.btnGhost, filter === k && { borderColor: hq.green }]}
-            onPress={() => setFilter(k)}
+            onPress={() => {
+              setFilter(k);
+              setOpenId(null);
+              resetConfirm();
+            }}
           >
             <Text style={hqStyles.btnGhostText}>{label}</Text>
           </TouchableOpacity>
@@ -206,7 +286,13 @@ export default function AdminWithdrawalsScreen() {
 
       {visible.length === 0 ? (
         <Text style={hqStyles.empty}>
-          {filter === 'pending' ? 'Nenhum saque pendente. Tudo em dia ✔' : 'Nenhum saque neste filtro.'}
+          {filter === 'pending'
+            ? ownerTab === 'driver'
+              ? 'Nenhum saque de motoboy pendente. Tudo em dia ✔'
+              : ownerTab === 'merchant'
+                ? 'Nenhum saque de comércio pendente. Tudo em dia ✔'
+                : 'Nenhum saque pendente. Tudo em dia ✔'
+            : 'Nenhum saque neste filtro.'}
         </Text>
       ) : (
         visible.map((row) => {

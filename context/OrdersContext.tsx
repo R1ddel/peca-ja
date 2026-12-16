@@ -1238,7 +1238,8 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       }
       void syncFleet({ force: true, extraOrders: [booked] });
 
-      if (booked.driverId && booked.driverAmount) {
+      const freightAmt = Number(booked.driverAmount ?? booked.deliveryFee ?? 0);
+      if (booked.driverId && freightAmt >= 0.01) {
         const stamped =
           user?.id && !booked.driverPlatformUserId
             ? { ...booked, driverPlatformUserId: user.id }

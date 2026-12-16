@@ -42,6 +42,9 @@ import { ensureProjectionSeeded } from '@/services/hqProjectionSeed';
 import { dualWriteCitySafe } from '@/services/relCatalogStore';
 import { dualWriteLedgerSafe } from '@/services/relLedgerStore';
 import { dualWriteApplicationSafe } from '@/services/relHqStore';
+import { reverseLedgerCreditsForOrder } from '@/services/orderLedgerServer';
+import { orderRefundPolicy } from '@/utils/orderCancelWindow';
+import { lookupMercadoPagoPayment } from '@/services/mercadopagoServer';
 
 type Ctx = {
   requireUser: (state: PlatformState, token?: string) => PlatformUser | null;
@@ -545,41 +548,177 @@ export async function handleAdminPlatformAction(
       const u = state.users.find((x) => x.id === id);
       return u?.name || u?.email || id;
     };
-    const map = (o: (typeof state.orders)[number]) => ({
-      orderId: o.id,
-      shopName: shopName(o.businessId) || o.businessName,
-      customerName: o.customerName || userName(o.userId),
-      total: o.total,
-      status: o.status,
-      paymentId: o.paymentId || '',
-      paymentProvider: o.paymentProvider || '',
-      paymentConfirmed: !!o.paymentConfirmed,
-      createdAt: o.createdAt,
-      cancelReason: o.cancelReason || '',
-      cancelledBy: o.cancelledBy || '',
-      refundStatus: o.refundStatus || '',
-      refundId: o.refundId || '',
-      refundMessage: o.refundMessage || '',
-      refundAt: o.refundAt || '',
-    });
+    const map = (o: (typeof state.orders)[number]) => {
+      const items = (o.items || []).map((it: any) => ({
+        name: String(it.name || it.productName || 'Item'),
+        qty: Number(it.quantity || it.qty || 1),
+        price: Number(it.price || it.unitPrice || 0),
+      }));
+      const u = o.userId ? state.users.find((x) => x.id === o.userId) : undefined;
+      const method = String(o.paymentMethod || o.paymentProvider || '').toLowerCase();
+      const payKind = method.includes('card') || method.includes('cartao') || method.includes('crédito') || method.includes('credito') || method.includes('débito') || method.includes('debito')
+        ? 'card'
+        : method.includes('pix')
+          ? 'pix'
+          : 'other';
+      return {
+        orderId: o.id,
+        shopName: shopName(o.businessId) || o.businessName,
+        customerName: o.customerName || userName(o.userId),
+        customerPhone: o.customerPhone || u?.phone || '',
+        customerEmail: u?.email || '',
+        address: o.address || '',
+        payKind,
+        total: o.total,
+        subtotal: o.subtotal ?? null,
+        deliveryFee: o.deliveryFee ?? null,
+        platformFee: o.platformFee ?? null,
+        discount: o.discount ?? null,
+        establishmentAmount: o.establishmentAmount ?? null,
+        driverAmount: o.driverAmount ?? null,
+        status: o.status,
+        paymentMethod: o.paymentMethod || '',
+        paymentId: o.paymentId || '',
+        paymentProvider: o.paymentProvider || '',
+        paymentConfirmed: !!o.paymentConfirmed,
+        createdAt: o.createdAt,
+        cancelledAt: o.cancelledAt || '',
+        cancelReason: o.cancelReason || '',
+        cancelledBy: o.cancelledBy || '',
+        driverName: o.driverName || '',
+        items,
+        itemCount: items.reduce((s, it) => s + (it.qty || 1), 0),
+        refundStatus: o.refundStatus || '',
+        refundId: o.refundId || '',
+        refundMessage: o.refundMessage || '',
+        refundAt: o.refundAt || '',
+        ...(() => {
+          const p = orderRefundPolicy(o);
+          return {
+            policyKind: p.kind,
+            policyLabel: p.label,
+            policyDetail: p.detail,
+          };
+        })(),
+      };
+    };
     const refunded = state.orders
-      .filter((o) => ['processing', 'confirmed', 'failed'].includes(String(o.refundStatus || '')))
+      .filter((o) => ['processing', 'confirmed', 'failed', 'skipped'].includes(String(o.refundStatus || '')))
       .sort((a, b) => new Date(b.refundAt || b.updatedAt).getTime() - new Date(a.refundAt || a.updatedAt).getTime())
       .map(map);
-    const since = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    const since = Date.now() - 30 * 24 * 60 * 60 * 1000;
     const eligible = state.orders
       .filter(
         (o) =>
           o.paymentConfirmed &&
           !!o.paymentId &&
           !String(o.paymentId).match(/^(mock_|local_|sim_)/) &&
-          !['processing', 'confirmed'].includes(String(o.refundStatus || '')) &&
+          !['processing', 'confirmed', 'skipped'].includes(String(o.refundStatus || '')) &&
           new Date(o.createdAt).getTime() >= since
       )
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, 60)
+      .slice(0, 80)
       .map(map);
-    return { ok: true, refunds: refunded, eligible };
+    return {
+      ok: true,
+      refunds: refunded,
+      eligible,
+      counts: {
+        paidOrders: state.orders.filter((o) => o.paymentConfirmed).length,
+        eligible: eligible.length,
+        refunded: refunded.length,
+      },
+    };
+  }
+
+  if (action.action === 'admin_refund_payment_lookup') {
+    const state = await loadAdminView(action);
+    const user = requireUser(state, action.token);
+    const gate = requirePerm(user, 'financial');
+    if (!gate.ok) return gate;
+    const paymentId = String(action.paymentId || '').trim();
+    if (!paymentId) return { ok: false, code: 'VALIDATION', message: 'paymentId obrigatório.' };
+    try {
+      const lookup = await lookupMercadoPagoPayment(paymentId);
+      return { ok: true, lookup };
+    } catch (err: any) {
+      return {
+        ok: false,
+        code: err?.body?.code || 'MP_LOOKUP',
+        message: err?.message || 'Não foi possível consultar o pagamento no Mercado Pago.',
+      };
+    }
+  }
+
+  if (action.action === 'admin_refund_mark_manual') {
+    const state0 = await loadAdminView(action);
+    const actor = requireUser(state0, action.token);
+    const gate = requirePerm(actor, 'financial');
+    if (!gate.ok) return gate;
+    const orderId = String(action.orderId || '').trim();
+    const receipt = String(action.receipt || '').trim().slice(0, 80);
+    const note = String(action.note || '').trim().slice(0, 200);
+    if (!orderId) return { ok: false, code: 'VALIDATION', message: 'orderId obrigatório.' };
+
+    const cur0 = state0.orders.find((o) => o.id === orderId);
+    if (!cur0) return { ok: false, code: 'NOT_FOUND', message: 'Pedido não encontrado.' };
+    if (cur0.refundStatus === 'confirmed') {
+      return { ok: true, order: cur0, idempotent: true };
+    }
+    if (!cur0.paymentConfirmed || !cur0.paymentId) {
+      return {
+        ok: false,
+        code: 'NOT_PAID',
+        message: 'Pedido sem pagamento confirmado — nada a estornar.',
+      };
+    }
+
+    const reversed = await reverseLedgerCreditsForOrder(orderId);
+    return mutatePlatformState((state) => {
+      const idx = state.orders.findIndex((o) => o.id === orderId);
+      if (idx < 0) {
+        return {
+          state,
+          result: { ok: false as const, code: 'NOT_FOUND', message: 'Pedido não encontrado.' },
+        };
+      }
+      const cur = state.orders[idx];
+      if (cur.refundStatus === 'confirmed') {
+        return { state, result: { ok: true as const, order: cur, idempotent: true } };
+      }
+      const next = {
+        ...cur,
+        refundStatus: 'confirmed' as const,
+        refundId: receipt || cur.refundId || `manual_${orderId}`,
+        refundMessage: note || 'Estorno manual no app do Mercado Pago (marcado no HQ).',
+        refundAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      const orders = [...state.orders];
+      orders[idx] = next;
+      let nextState: PlatformState = { ...state, orders };
+      nextState = appendAuditLog(nextState, {
+        ...auditActor(actor!),
+        action: 'refund.mark_manual',
+        entityType: 'order',
+        entityId: orderId,
+        after: {
+          amount: next.total,
+          receipt: next.refundId,
+          ledgerReversed: reversed.reversed,
+        },
+        reason: next.refundMessage,
+        result: 'success',
+      });
+      return {
+        state: nextState,
+        result: {
+          ok: true as const,
+          order: next,
+          ledgerReversed: reversed.reversed,
+        },
+      };
+    });
   }
 
   if (action.action === 'admin_withdrawal_mark_paid') {

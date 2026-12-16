@@ -708,6 +708,115 @@ export async function getPixPayout(payoutId: string): Promise<PixPayoutResult> {
  * Estorno total ou parcial de um pagamento MP.
  * POST /v1/payments/:id/refunds
  */
+/** Resumo do pagamento no MP para o HQ achar e estornar. */
+export type MpPaymentLookup = {
+  kind: 'pix' | 'card' | 'other';
+  paymentId: string;
+  orderId?: string;
+  status: string;
+  amount: number | null;
+  payerEmail?: string;
+  payerName?: string;
+  cardLastFour?: string;
+  cardBrand?: string;
+  installments?: number;
+  refundedAmount?: number;
+  dateApproved?: string;
+  howToRefund: string;
+};
+
+export async function lookupMercadoPagoPayment(
+  paymentOrOrderId: string
+): Promise<MpPaymentLookup> {
+  const id = String(paymentOrOrderId || '').trim();
+  if (!id) {
+    throw Object.assign(new Error('ID do pagamento obrigatório.'), { status: 400 });
+  }
+  if (!isMercadoPagoConfigured()) {
+    throw Object.assign(new Error('MP_ACCESS_TOKEN não configurado.'), {
+      status: 503,
+      body: { code: 'NO_TOKEN' },
+    });
+  }
+
+  let pay: any = null;
+  let orderId: string | undefined;
+
+  if (looksLikeMpOrderId(id)) {
+    const order = await mpFetch(`/v1/orders/${encodeURIComponent(id)}`, { method: 'GET' });
+    orderId = String(order?.id || id);
+    pay = firstOrderPayment(order);
+    if (!pay && order) {
+      // Order sem payment aninhado — devolve o que der.
+      const status = String(order?.status || '');
+      return {
+        kind: 'pix',
+        paymentId: orderId,
+        orderId,
+        status,
+        amount: order?.total_amount != null ? Number(order.total_amount) : null,
+        howToRefund:
+          'No app do Mercado Pago: Atividade → busque este pedido/pagamento → Estornar. O valor volta pelo mesmo Pix que o cliente usou. Não envie um Pix novo com o QR da cobrança.',
+      };
+    }
+  } else {
+    pay = await mpFetch(`/v1/payments/${encodeURIComponent(id)}`, { method: 'GET' });
+  }
+
+  const methodId = String(
+    pay?.payment_method_id || pay?.payment_method?.id || ''
+  ).toLowerCase();
+  const typeId = String(
+    pay?.payment_type_id || pay?.payment_method?.type || ''
+  ).toLowerCase();
+  const isPix = methodId === 'pix' || typeId === 'bank_transfer' || typeId.includes('pix');
+  const isCard =
+    typeId.includes('credit') ||
+    typeId.includes('debit') ||
+    methodId.includes('visa') ||
+    methodId.includes('master') ||
+    methodId.includes('elo') ||
+    methodId.includes('amex') ||
+    !!pay?.card;
+
+  const card = pay?.card || {};
+  const payer = pay?.payer || {};
+  const amount =
+    pay?.transaction_amount != null
+      ? Number(pay.transaction_amount)
+      : pay?.amount != null
+        ? Number(pay.amount)
+        : null;
+  const paymentId = String(pay?.id || id);
+  const kind: MpPaymentLookup['kind'] = isPix ? 'pix' : isCard ? 'card' : 'other';
+
+  const howToRefund =
+    kind === 'card'
+      ? 'Cartão: o estorno automático devolve no MESMO cartão. No app do MP → Atividade → abra este pagamento → Estornar. Não mande Pix para pagamento de cartão.'
+      : kind === 'pix'
+        ? 'Pix: no app do MP → Atividade → abra este pagamento → Estornar. O dinheiro volta para a conta Pix que pagou. O QR/copia-e-cola do pedido era só para COBRAR — não serve para devolver.'
+        : 'No app do Mercado Pago → Atividade → busque este ID → Estornar.';
+
+  return {
+    kind,
+    paymentId,
+    orderId,
+    status: String(pay?.status || ''),
+    amount,
+    payerEmail: payer?.email ? String(payer.email) : undefined,
+    payerName: [payer?.first_name, payer?.last_name].filter(Boolean).join(' ') || undefined,
+    cardLastFour: card?.last_four_digits ? String(card.last_four_digits) : undefined,
+    cardBrand: methodId || undefined,
+    installments: pay?.installments != null ? Number(pay.installments) : undefined,
+    refundedAmount:
+      pay?.transaction_amount_refunded != null
+        ? Number(pay.transaction_amount_refunded)
+        : undefined,
+    dateApproved: pay?.date_approved ? String(pay.date_approved) : undefined,
+    howToRefund,
+  };
+}
+
 export async function refundMercadoPagoPayment(input: {
   paymentId: string;
   amount?: number;

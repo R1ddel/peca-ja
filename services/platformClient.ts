@@ -490,6 +490,22 @@ export async function platformAdminWithdrawalsList(
 export async function platformAdminRefundsList(token: string) {
   return post({ action: 'admin_refunds_list', token } as any);
 }
+export async function platformAdminRefundMarkManual(
+  token: string,
+  orderId: string,
+  opts?: { receipt?: string; note?: string }
+) {
+  return post({
+    action: 'admin_refund_mark_manual',
+    token,
+    orderId,
+    receipt: opts?.receipt,
+    note: opts?.note,
+  } as any);
+}
+export async function platformAdminRefundPaymentLookup(token: string, paymentId: string) {
+  return post({ action: 'admin_refund_payment_lookup', token, paymentId } as any);
+}
 export async function platformAdminWithdrawalMarkPaid(
   token: string,
   id: string,

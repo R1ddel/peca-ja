@@ -98,14 +98,14 @@ export function customerDelayCancel(
 
 /**
  * Vazio = pode cancelar (o estorno segue se o pagamento foi confirmado).
- * Cliente: antes da loja aceitar, nos 2 min iniciais, ou depois da tolerância de atraso.
- * A tolerância abre a opção. O cliente pode esperar e não cancelar.
+ * Cliente: só enquanto a loja NÃO aceitou (status pendente).
  * Loja: antes da retirada, com estorno integral.
+ * Atraso (loja/entrega) não libera mais cancelamento no app — vai pro suporte/HQ.
  */
 export function orderCancelBlockReason(
   order: CancelPolicyOrder,
   by: 'customer' | 'merchant' | 'system' = 'customer',
-  nowMs = Date.now()
+  _nowMs = Date.now()
 ): string {
   if (order.status === 'cancelado') return 'Pedido já cancelado.';
   if (order.status === 'entregue') {
@@ -114,24 +114,56 @@ export function orderCancelBlockReason(
 
   if (by === 'merchant' || by === 'system') {
     if (leftStore(order)) {
-      return 'O entregador já retirou o pedido. O cliente pode cancelar com reembolso 20 minutos depois do prazo da entrega.';
+      return 'O entregador já retirou o pedido. Cancelamento com estorno só pelo suporte.';
     }
     return '';
   }
 
+  // Cliente: só antes da loja aceitar.
   if (order.status === 'pendente') return '';
 
-  if (!leftStore(order) && isWithinOrderCancelWindow(order.createdAt, nowMs)) {
-    return '';
+  return 'A loja já aceitou o pedido. Não é mais possível cancelar por aqui. Fale com o suporte.';
+}
+
+export type RefundPolicyKind = 'in' | 'out';
+
+/**
+ * Selo do HQ: estorno "dentro da regra" vs "fora (só suporte)".
+ * Dentro: ainda pendente (loja não aceitou) OU já cancelado pela loja antes da retirada
+ * OU cancelado pelo cliente (no app ele só cancela antes do aceite).
+ */
+export function orderRefundPolicy(order: {
+  status: string;
+  cancelledBy?: string | null;
+  pickupVerifiedAt?: string | null;
+  kitchenReadyAt?: string | null;
+}): { kind: RefundPolicyKind; label: string; detail: string } {
+  if (order.status === 'pendente') {
+    return {
+      kind: 'in',
+      label: 'Dentro da regra',
+      detail: 'Loja ainda não aceitou. Cliente ou HQ podem estornar.',
+    };
   }
-
-  if (customerDelayCancel(order, nowMs)) return '';
-
-  if (leftStore(order) || order.kitchenReadyAt) {
-    return 'O pedido já está a caminho. Você pode cancelar e receber o reembolso 20 minutos depois do prazo da entrega. Se quiser esperar, o pedido continua.';
+  if (order.status === 'cancelado' && order.cancelledBy === 'customer') {
+    return {
+      kind: 'in',
+      label: 'Dentro da regra',
+      detail: 'Cancelado pelo cliente antes do aceite da loja.',
+    };
   }
-
-  return 'A loja já aceitou o pedido. Você pode cancelar e receber o reembolso se ele não ficar pronto no prazo informado mais 35 minutos. Se quiser esperar, o pedido continua.';
+  if (order.status === 'cancelado' && order.cancelledBy === 'merchant' && !leftStore(order)) {
+    return {
+      kind: 'in',
+      label: 'Dentro da regra',
+      detail: 'Cancelado pela loja antes da retirada.',
+    };
+  }
+  return {
+    kind: 'out',
+    label: 'Fora da regra',
+    detail: 'Loja já aceitou ou o caso é excepcional. Só suporte/HQ, com confirmação extra.',
+  };
 }
 
 export function orderCancelWindowError(createdAt: string | undefined): string {

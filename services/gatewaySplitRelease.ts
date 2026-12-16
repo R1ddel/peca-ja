@@ -176,16 +176,22 @@ async function payParty(params: {
 export async function releaseGatewaySplit(incoming: Order): Promise<GatewaySplitResult> {
   const state = await loadPlatformState();
   const stored = state.orders.find((o) => o.id === incoming.id);
+  // Incoming ganha nos campos da entrega: o snapshot do app traz driverPlatformUserId /
+  // status entregue. O stored antigo (sem esses campos) não pode apagar o crédito do frete.
   const order: Order = stored
     ? {
-        ...incoming,
         ...stored,
-        status: incoming.status === 'entregue' ? 'entregue' : stored.status,
-        pickupVerifiedAt: stored.pickupVerifiedAt || incoming.pickupVerifiedAt,
-        deliveryVerifiedAt: stored.deliveryVerifiedAt || incoming.deliveryVerifiedAt,
-        establishmentAmount: stored.establishmentAmount ?? incoming.establishmentAmount,
-        driverAmount: stored.driverAmount ?? incoming.driverAmount,
-        platformFee: stored.platformFee ?? incoming.platformFee,
+        ...incoming,
+        status: incoming.status === 'entregue' ? 'entregue' : incoming.status || stored.status,
+        pickupVerifiedAt: incoming.pickupVerifiedAt || stored.pickupVerifiedAt,
+        deliveryVerifiedAt: incoming.deliveryVerifiedAt || stored.deliveryVerifiedAt,
+        driverPlatformUserId:
+          incoming.driverPlatformUserId || stored.driverPlatformUserId || null,
+        driverId: incoming.driverId ?? stored.driverId,
+        establishmentAmount: incoming.establishmentAmount ?? stored.establishmentAmount,
+        driverAmount: incoming.driverAmount ?? stored.driverAmount,
+        platformFee: incoming.platformFee ?? stored.platformFee,
+        paymentConfirmed: incoming.paymentConfirmed ?? stored.paymentConfirmed,
       }
     : incoming;
 
@@ -287,7 +293,23 @@ export async function releaseGatewaySplit(incoming: Order): Promise<GatewaySplit
   let simulated = false;
   const notes: string[] = [];
 
-  if (merchantPay >= 0.01) {
+  // Modo manual: credita o ledger e NÃO tenta Pix-out (Payouts bloqueado).
+  // Loja/entregador sacam pela fila /admin/withdrawals.
+  const payoutMode = (process.env.MP_PAYOUT_MODE || 'live').trim().toLowerCase();
+  const skipAutoPayout = payoutMode === 'manual';
+
+  if (skipAutoPayout) {
+    if (merchantPay >= 0.01) {
+      merchantStatus = 'skipped';
+      notes.push('Repasse automático desligado (MP_PAYOUT_MODE=manual). Loja saca pelo app.');
+    }
+    if (driverPay >= 0.01) {
+      driverStatus = 'skipped';
+      notes.push('Repasse automático desligado. Entregador saca pelo app (fila manual).');
+    }
+  }
+
+  if (!skipAutoPayout && merchantPay >= 0.01) {
     const profile = findProfile(profiles, 'merchant', [order.businessId]);
     if (!profile) {
       merchantStatus = 'missing_key';
@@ -306,7 +328,7 @@ export async function releaseGatewaySplit(incoming: Order): Promise<GatewaySplit
     }
   }
 
-  if (driverPay >= 0.01) {
+  if (!skipAutoPayout && driverPay >= 0.01) {
     const profile = findProfile(profiles, 'driver', [order.driverPlatformUserId, order.driverId]);
     if (!profile) {
       driverStatus = 'missing_key';

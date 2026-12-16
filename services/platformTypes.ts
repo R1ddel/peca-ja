@@ -477,6 +477,18 @@ export type PlatformAction =
       token: string;
     }
   | {
+      action: 'admin_refund_mark_manual';
+      token: string;
+      orderId: string;
+      receipt?: string;
+      note?: string;
+    }
+  | {
+      action: 'admin_refund_payment_lookup';
+      token: string;
+      paymentId: string;
+    }
+  | {
       action: 'admin_withdrawal_mark_paid';
       token: string;
       id: string;
