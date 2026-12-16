@@ -17,6 +17,7 @@ import { getPlatformToken, setPlatformToken } from '@/services/platformSession';
 import { hydrateDemoLocation } from '@/utils/demoLocation';
 import {
   applyLocalPasswordReset,
+  createLocalPasswordReset,
   findLocalUserByEmail,
   getLocalUsers,
   hydrateLocalAccountIfRemembered,
@@ -28,7 +29,7 @@ import { normalizeEmail } from '@/utils/authEmail';
 import { AlertHost } from '@/components/AlertHost';
 import '@/utils/alert/showAlert';
 
-type AuthResult = { success: boolean; error?: string; cloud?: boolean };
+type AuthResult = { success: boolean; error?: string; cloud?: boolean; localCode?: string };
 type AuthOptions = { requireCloud?: boolean };
 
 interface AuthContextType {
@@ -302,8 +303,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     await hydrateLocalAccountIfRemembered(trimmed);
 
-    await platformRequestPasswordReset(trimmed);
-    return { success: true };
+    const remote = await platformRequestPasswordReset(trimmed);
+    if (remote?.ok) {
+      return { success: true, cloud: true };
+    }
+    if (remote && !remote.ok && remote.code === 'RATE_LIMIT') {
+      return {
+        success: false,
+        error: remote.message || 'Muitas tentativas. Aguarde um pouco e tente de novo.',
+      };
+    }
+
+    // Nuvem offline / falhou — código só neste aparelho (conta local).
+    const local = await createLocalPasswordReset(trimmed);
+    if (local.ok) {
+      return { success: true, cloud: false, localCode: local.token };
+    }
+
+    if (!remote) {
+      return {
+        success: false,
+        error: 'Sem conexão com a nuvem agora. Verifique a internet e tente de novo.',
+      };
+    }
+
+    // Resposta genérica (não revela se o e-mail existe).
+    return { success: true, cloud: true };
   }, []);
 
   const resetPassword = useCallback(

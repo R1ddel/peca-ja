@@ -193,9 +193,21 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
     setLoading(true);
     setError('');
     setInfo('');
-    await requestPasswordReset(em);
+    const result = await requestPasswordReset(em);
     setLoading(false);
-    setInfo('Se a conta existir, enviaremos as instruções por e-mail.');
+    if (!result.success) {
+      setError(result.error ?? 'Não foi possível pedir o código agora.');
+      return;
+    }
+    if (result.localCode) {
+      setInfo(
+        `Nuvem offline — use este código neste aparelho: ${result.localCode} (válido por 20 min).`
+      );
+    } else {
+      setInfo(
+        'Se a conta existir, enviamos um código por e-mail. Confira a caixa de entrada e o spam.'
+      );
+    }
     setRecoverStep('code');
   }
 

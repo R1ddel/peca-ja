@@ -12,8 +12,9 @@ import {
   tokensMatch,
   dummyPasswordCheck,
   newNumericCode,
+  emailKey,
 } from '@/services/platformCrypto';
-import { sendPasswordResetEmail } from '@/services/resetMail';
+import { isResetMailConfigured, sendPasswordResetEmail } from '@/services/resetMail';
 import {
   mutatePlatformState,
   loadPlatformState,
@@ -123,7 +124,11 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     } else if (process.env.NODE_ENV === 'production') {
       return { ok: false, code: 'DB' };
     }
-    return { ok: true };
+    return {
+      ok: true,
+      /** Sem isso o “esqueci a senha” responde 200 e não entrega e-mail. */
+      resetMailConfigured: isResetMailConfigured(),
+    };
   }
 
   if (action.action === 'register') {
@@ -321,7 +326,15 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
         await upsertPasswordResetRel({ email, tokenHash, expiresAt, attempts: 0 });
       });
       try {
-        await sendPasswordResetEmail(email, token);
+        const mailed = await sendPasswordResetEmail(email, token);
+        if (!mailed.ok) {
+          console.error(
+            '[reset] e-mail NÃO enviado',
+            emailKey(email),
+            mailed.error || 'unknown',
+            mailed.configured ? 'resend-on' : 'resend-off'
+          );
+        }
       } catch (err) {
         console.error('[reset] envio falhou', (err as { message?: string })?.message);
       }
