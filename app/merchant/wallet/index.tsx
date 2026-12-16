@@ -149,10 +149,7 @@ export default function MerchantWalletScreen() {
         <View style={styles.hero}>
           <Text style={styles.heroLabel}>Saldo para saque</Text>
           <Text style={styles.heroValue}>{formatPrice(displayBalance)}</Text>
-          <Text style={styles.heroSub}>
-            Entra na entrega, nesta carteira. O saque sai deste valor
-            {ledgerBalance != null ? `, no teto da nuvem (${formatPrice(Math.max(0, ledgerBalance))})` : ''}.
-          </Text>
+          <Text style={styles.heroSub}>Disponível para saque</Text>
           <Text style={styles.heroShop}>{shopName || 'Sua loja'}</Text>
           {cloudShort || pendingCloud > 0 || splitHeld > 0 || (ledgerBalance == null && localAvailable >= 0.01) ? (
             <View style={styles.debtBanner}>
@@ -160,21 +157,21 @@ export default function MerchantWalletScreen() {
               <View style={{ flex: 1 }}>
                 <Text style={styles.debtTitle}>
                   {splitHeld > 0
-                    ? 'O gateway ainda não enviou o Pix'
+                    ? 'Repasse pendente'
                     : cloudShort
-                      ? 'Nuvem confirmou menos'
+                      ? 'Saldo limitado pela nuvem'
                       : pendingCloud > 0
-                        ? 'Nuvem não confirmou o crédito'
-                        : 'Nuvem desconectada'}
+                        ? 'Aguardando crédito na nuvem'
+                        : 'Sem conexão com a nuvem'}
                 </Text>
                 <Text style={styles.debtText}>
                   {splitHeld > 0
-                    ? 'A entrega foi confirmada, mas a chave Pix não está no servidor ou o Mercado Pago recusou. O valor continua nesta carteira. Salve a chave de novo e o próximo pedido tenta o repasse outra vez.'
+                    ? 'Confira a chave Pix da loja e tente de novo no próximo pedido.'
                     : cloudShort
-                      ? `Esta carteira tem ${formatPrice(localAvailable)}. A nuvem tem ${formatPrice(Math.max(0, ledgerBalance ?? 0))}. O saque fica no menor valor até a nuvem aceitar.`
+                      ? `Saque limitado a ${formatPrice(Math.max(0, ledgerBalance ?? 0))}.`
                       : pendingCloud > 0
-                      ? `${pendingCloud === 1 ? '1 pedido entregue' : `${pendingCloud} pedidos entregues`} ainda sem crédito na nuvem. O saldo daqui pode subir, mas o Pix do servidor pode recusar.`
-                      : 'Sem sessão da nuvem. O número é desta carteira. O servidor pode recusar o Pix se o crédito de lá não entrou.'}
+                      ? 'Alguns pedidos ainda não entraram no saldo da nuvem.'
+                      : 'Entre na conta para sacar pela nuvem.'}
                 </Text>
               </View>
             </View>
@@ -274,32 +271,13 @@ export default function MerchantWalletScreen() {
           <Text style={styles.rulesTitle}>Como funciona</Text>
           <Rule
             icon="checkmark-circle-outline"
-            text="No Pix ou no cartão, depois que o cliente e o entregador confirmam, o gateway envia a parte da loja para a chave Pix. A taxa fica na Peça Já. O frete vai para quem entregou."
-          />
-          <Rule
-            icon="flash-outline"
-            text="O saque sai desta carteira, neste aparelho. Se a nuvem tiver confirmado menos, o valor fica limitado a ela."
-          />
-          <Rule
-            icon="cash-outline"
-            text="Pedido em dinheiro: a loja fica com a cédula. A taxa Peça Já vira débito e é abatida no próximo Pix/cartão (não no frete)."
+            text="Após a entrega, o valor da loja vai para a chave Pix cadastrada."
           />
           <Rule
             icon="wallet-outline"
-            text={`Mínimo de ${formatPrice(WALLET_MIN_WITHDRAW)} por saque e no máximo ${WALLET_MAX_WITHDRAWS_PER_DAY} saque por dia.`}
+            text={`Saque mínimo ${formatPrice(WALLET_MIN_WITHDRAW)} · até ${WALLET_MAX_WITHDRAWS_PER_DAY} por dia.`}
           />
-          <Rule
-            icon="key-outline"
-            text="É preciso ter uma chave Pix cadastrada (uma vez) para pedir saque."
-          />
-          <Rule
-            icon="close-circle-outline"
-            text="Se o pedido for cancelado depois da entrega, o crédito sai deste saldo."
-          />
-          <Rule
-            icon="list-outline"
-            text="Cada saque pago gera um comprovante no extrato (código, autenticação e chave Pix), para copiar ou compartilhar."
-          />
+          <Rule icon="key-outline" text="Cadastre a chave Pix uma vez antes de sacar." />
         </View>
 
         <Text style={styles.sectionTitle}>Extrato</Text>

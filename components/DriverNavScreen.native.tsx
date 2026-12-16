@@ -400,7 +400,7 @@ export default function DriverNavScreen() {
             ) : (
               <>
                 <Ionicons name="navigate" size={20} color="#fff" />
-                <Text style={styles.wazeText}>Abrir no Waze</Text>
+                <Text style={styles.wazeText}>GPS externo (opcional)</Text>
               </>
             )}
           </TouchableOpacity>

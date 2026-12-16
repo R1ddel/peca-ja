@@ -433,12 +433,12 @@ export default function HomeScreen() {
             {isMobile ? (
               <LinearGradient
                 colors={[
-                  'rgba(0,168,107,0.72)',
-                  'rgba(0,168,107,0.32)',
-                  'rgba(0,168,107,0.06)',
+                  'rgba(0,168,107,0.55)',
+                  'rgba(0,168,107,0.22)',
+                  'rgba(0,168,107,0.04)',
                   'transparent',
                 ]}
-                locations={[0, 0.34, 0.56, 1]}
+                locations={[0, 0.3, 0.55, 1]}
                 start={{ x: 0, y: 0.5 }}
                 end={{ x: 1, y: 0.5 }}
                 style={styles.heroMobileScrim}

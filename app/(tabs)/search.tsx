@@ -219,6 +219,7 @@ export default function SearchScreen() {
             onSubmitEditing={() => rememberSearch(query)}
             returnKeyType="search"
             autoFocus
+            underlineColorAndroid="transparent"
             accessibilityLabel="Campo de busca"
           />
           {query.length > 0 && (
@@ -523,7 +524,16 @@ const styles = StyleSheet.create({
     gap: theme.spacing.sm,
     ...theme.shadow.soft,
   },
-  searchInput: { flex: 1, fontSize: theme.fontSize.md, color: theme.colors.text },
+  searchInput: {
+    flex: 1,
+    fontSize: theme.fontSize.md,
+    color: theme.colors.text,
+    borderWidth: 0,
+    outlineWidth: 0,
+    backgroundColor: 'transparent',
+    paddingVertical: 0,
+    margin: 0,
+  },
   content: { paddingHorizontal: theme.spacing.md, paddingBottom: theme.spacing.xl },
   destaqueHeader: {
     flexDirection: 'row',

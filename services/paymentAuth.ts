@@ -29,7 +29,12 @@ export async function requirePaymentSession(
     return {
       ok: false,
       response: Response.json(
-        { ok: false, code: 'AUTH', message: 'Sessão obrigatória.' },
+        {
+          ok: false,
+          code: 'AUTH',
+          message:
+            'Faça login de novo (Perfil → Entrar). Sem sessão na nuvem o Pix não gera QR.',
+        },
         { status: 401 }
       ),
     };

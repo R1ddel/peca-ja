@@ -150,9 +150,85 @@ function hasCredit(wallet: DriverWallet, orderId: string): boolean {
   );
 }
 
+function hasOpenGatewayAutoWithdraw(wallet: DriverWallet, orderId: string): boolean {
+  return wallet.entries.some(
+    (e) =>
+      e.type === 'withdrawal' &&
+      e.orderId === orderId &&
+      (e.status === 'pending' || e.status === 'paid') &&
+      (e.id === `dgw_${orderId}` || (e.description || '').includes('Repasse automático'))
+  );
+}
+
+/** Gateway pagou o frete: credita e debita na hora — sem saldo duplicado pra saque. */
+export async function settleDriverWalletAfterGatewaySplit(
+  order: Order,
+  split: NonNullable<Order['gatewaySplit']>
+): Promise<DriverWallet | null> {
+  if (!order.driverId || !order.driverId.startsWith('da_')) return null;
+  if (order.status !== 'entregue') return null;
+  const status = split.driverStatus;
+  if (status !== 'paid' && status !== 'pending') return null;
+
+  const amount = round2(
+    typeof split.driverAmount === 'number' && split.driverAmount > 0
+      ? split.driverAmount
+      : driverEarningsOf(order)
+  );
+  if (amount < 0.01) return null;
+
+  const applicationId = order.driverId.replace(/^da_/, '');
+  const all = await loadAll();
+  let wallet = all.find((w) => w.driverId === order.driverId);
+  if (!wallet) {
+    wallet = emptyWallet(order.driverId, applicationId);
+    all.unshift(wallet);
+  }
+  if (hasOpenGatewayAutoWithdraw(wallet, order.id)) return wallet;
+
+  const now = new Date().toISOString();
+  const nextEntries = [...wallet.entries];
+  if (!hasCredit(wallet, order.id)) {
+    nextEntries.unshift({
+      id: `dcr_${order.id}`,
+      driverId: order.driverId,
+      type: 'credit',
+      amount,
+      orderId: order.id,
+      description: `Entrega ${order.businessName} · #${order.id.slice(-6).toUpperCase()}`,
+      createdAt: now,
+    });
+  }
+  nextEntries.unshift({
+    id: `dgw_${order.id}`,
+    driverId: order.driverId,
+    type: 'withdrawal',
+    amount,
+    orderId: order.id,
+    description: `Repasse automático Pix · frete #${order.id.slice(-6).toUpperCase()}`,
+    createdAt: now,
+    status: status === 'paid' ? 'paid' : 'pending',
+    paidAt: status === 'paid' ? now : null,
+  });
+
+  const next: DriverWallet = {
+    ...wallet,
+    entries: nextEntries,
+    updatedAt: now,
+  };
+  await saveAll(all.map((w) => (w.driverId === order.driverId ? next : w)));
+  return next;
+}
+
 export async function creditDeliveryToDriverWallet(order: Order): Promise<DriverWallet | null> {
   if (!order.driverId || !order.driverId.startsWith('da_')) return null;
   if (order.status !== 'entregue') return null;
+
+  const auto = order.gatewaySplit?.driverStatus;
+  if (auto === 'paid' || auto === 'pending') {
+    return settleDriverWalletAfterGatewaySplit(order, order.gatewaySplit!);
+  }
+
   const amount = driverEarningsOf(order);
   if (amount <= 0) return null;
 

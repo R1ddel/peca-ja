@@ -27,24 +27,25 @@ export function sanitizeOrderForFleet(
   viewerFleetId?: string | null
 ): Order {
   const assigned =
-    viewerFleetId &&
+    !!viewerFleetId &&
     (order.driverId === viewerFleetId || order.offeredToDriverId === viewerFleetId);
-  if (!assigned) {
-    const {
-      pickupCode: _p,
-      deliveryCode: _d,
-      customerPhone: _c,
-      ...rest
-    } = order as Order & {
-      pickupCode?: string;
-      deliveryCode?: string;
-      customerPhone?: string;
-    };
-    return rest as Order;
+
+  // Código de RETIRADA sempre viaja no sync (loja e motoboy precisam do mesmo).
+  // Só escondemos o código do CLIENTE e o telefone quando não for o designado.
+  if (assigned) {
+    const { deliveryCode: _delivery, ...forDriver } = order;
+    return forDriver;
   }
-  // O motoboy mostra o código de retirada na loja. O código do cliente fica só com o cliente.
-  const { deliveryCode: _delivery, ...forDriver } = order;
-  return forDriver;
+
+  const {
+    deliveryCode: _d,
+    customerPhone: _c,
+    ...rest
+  } = order as Order & {
+    deliveryCode?: string;
+    customerPhone?: string;
+  };
+  return rest as Order;
 }
 
 export function publicDriversMap(

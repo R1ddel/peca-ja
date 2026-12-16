@@ -176,8 +176,12 @@ export default function DriverPanelScreen() {
         const id = driverFleetId(found);
         setOnline(await getDriverOnline(id));
         const snapshot = ordersRef.current;
-        const w = await syncDriverWalletFromOrders(id, found.id, snapshot);
-        setBalance(driverAvailableBalance(w));
+        try {
+          const w = await syncDriverWalletFromOrders(id, found.id, snapshot);
+          setBalance(driverAvailableBalance(w));
+        } catch {
+          setBalance(0);
+        }
 
         if (!hasLoadedRef.current) setLeagueLoading(true);
         let ordersForLeague = snapshot;
@@ -198,10 +202,17 @@ export default function DriverPanelScreen() {
           }
         }
 
-        const snap = await buildLeagueSnapshot(ordersForLeague, id);
-        setLeague(snap);
+        try {
+          const snap = await buildLeagueSnapshot(ordersForLeague, id);
+          setLeague(snap);
+        } catch {
+          setLeague(null);
+        }
         setLeagueLoading(false);
       }
+    } catch {
+      // Nunca deixa o painel preso em loading / tela vazia.
+      setApp((prev) => prev);
     } finally {
       hasLoadedRef.current = true;
       setLoading(false);

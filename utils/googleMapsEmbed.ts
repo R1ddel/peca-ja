@@ -1,6 +1,6 @@
 /**
- * URLs do Google Maps para embutir no app (web) e deep links.
- * Sem API key — usa o embed clássico com lat/lng explícitos.
+ * URLs do Google Maps para iframe dentro do Peça Já (sem API key).
+ * Visual = Maps; navegação fica no app, sem deep link externo.
  */
 
 export type MapPoint = { latitude: number; longitude: number };
@@ -9,7 +9,21 @@ function ll(p: MapPoint): string {
   return `${Number(p.latitude).toFixed(6)},${Number(p.longitude).toFixed(6)}`;
 }
 
-/** Mapa embutido centrado no pin (rodando dentro do app). */
+function mid(a: MapPoint, b: MapPoint): MapPoint {
+  return {
+    latitude: (a.latitude + b.latitude) / 2,
+    longitude: (a.longitude + b.longitude) / 2,
+  };
+}
+
+function roughlySame(a: MapPoint, b: MapPoint, eps = 0.00025): boolean {
+  return (
+    Math.abs(a.latitude - b.latitude) < eps &&
+    Math.abs(a.longitude - b.longitude) < eps
+  );
+}
+
+/** Mapa embutido centrado no pin (estilo Maps). */
 export function googleMapsEmbedUrl(
   point: MapPoint,
   opts?: { zoom?: number; label?: string }
@@ -17,15 +31,42 @@ export function googleMapsEmbedUrl(
   const zoom = opts?.zoom ?? 16;
   const label = (opts?.label || 'Peça Já').trim();
   const q = encodeURIComponent(`${label}@${ll(point)}`);
-  return `https://maps.google.com/maps?q=${q}&ll=${ll(point)}&z=${zoom}&hl=pt-BR&output=embed`;
+  return (
+    `https://maps.google.com/maps?q=${q}` +
+    `&ll=${ll(point)}&z=${zoom}&hl=pt-BR&ie=UTF8&t=m&output=embed`
+  );
 }
 
-/** Rota embutida origem → destino. */
+/**
+ * Rota embutida origem → destino (painel de direções do Maps).
+ * Se origem ≈ destino, cai no pin único com zoom alto.
+ */
 export function googleMapsEmbedDirectionsUrl(
   from: MapPoint,
   to: MapPoint,
-  opts?: { label?: string }
+  opts?: { label?: string; zoom?: number }
 ): string {
+  if (roughlySame(from, to)) {
+    return googleMapsEmbedUrl(to, {
+      zoom: opts?.zoom ?? 17,
+      label: opts?.label || 'Destino',
+    });
+  }
+
   const destLabel = encodeURIComponent(opts?.label || 'Destino');
-  return `https://maps.google.com/maps?saddr=${ll(from)}&daddr=${ll(to)}+(${destLabel})&hl=pt-BR&dirflg=d&output=embed`;
+  const center = mid(from, to);
+  const zoom = opts?.zoom ?? 14;
+
+  return (
+    `https://maps.google.com/maps` +
+    `?saddr=${ll(from)}` +
+    `&daddr=${ll(to)}+(${destLabel})` +
+    `&ll=${ll(center)}` +
+    `&z=${zoom}` +
+    `&dirflg=d` +
+    `&hl=pt-BR` +
+    `&ie=UTF8` +
+    `&t=m` +
+    `&output=embed`
+  );
 }

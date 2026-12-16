@@ -149,24 +149,51 @@ export function WebTileMap({
           <TileImage key={t.key} tile={t} />
         ))}
 
-        {/* Rota estilo Waze (pontos densos — sem depender de transform-origin) */}
-        {routePixels.map((p, i) => (
-          <View
-            key={`route-${i}`}
-            style={{
-              position: 'absolute',
-              left: p.x - 4,
-              top: p.y - 4,
-              width: 8,
-              height: 8,
-              borderRadius: 4,
-              backgroundColor: '#00C853',
-              borderWidth: 1.5,
-              borderColor: '#fff',
-            }}
-            pointerEvents="none"
-          />
-        ))}
+        {/* Rota traçada: segmentos + pontos (sem SVG / sem iframe) */}
+        {routePixels.slice(1).map((p, i) => {
+          const a = routePixels[i];
+          const dx = p.x - a.x;
+          const dy = p.y - a.y;
+          const len = Math.sqrt(dx * dx + dy * dy);
+          if (len < 1.5) return null;
+          const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
+          return (
+            <View
+              key={`seg-${i}`}
+              pointerEvents="none"
+              style={{
+                position: 'absolute',
+                left: (a.x + p.x) / 2 - len / 2,
+                top: (a.y + p.y) / 2 - 3,
+                width: len,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: '#7C3AED',
+                opacity: 0.92,
+                transform: [{ rotate: `${angle}deg` }],
+              }}
+            />
+          );
+        })}
+        {routePixels
+          .filter((_, i) => i % 3 === 0 || i === routePixels.length - 1)
+          .map((p, i) => (
+            <View
+              key={`route-dot-${i}`}
+              style={{
+                position: 'absolute',
+                left: p.x - 3,
+                top: p.y - 3,
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: '#5B21B6',
+                borderWidth: 1,
+                borderColor: '#fff',
+              }}
+              pointerEvents="none"
+            />
+          ))}
 
         {markerPixels.map((m) => {
           const isYou = m.kind === 'you';

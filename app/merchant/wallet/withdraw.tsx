@@ -141,6 +141,16 @@ export default function MerchantWithdrawScreen() {
                   return;
                 }
 
+                if (api.manual) {
+                  Alert.alert(
+                    'Saque na fila',
+                    api.message ||
+                      `${formatPrice(amount)} solicitado. A Peça Já envia o Pix pra sua chave em breve.`,
+                    [{ text: 'OK', onPress: () => router.replace('/merchant/wallet' as any) }]
+                  );
+                  return;
+                }
+
                 let current = next;
                 let status = api.status;
                 const payoutId =

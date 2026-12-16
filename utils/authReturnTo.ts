@@ -24,10 +24,18 @@ export function sanitizeAuthReturnTo(raw?: string | string[] | null): string | n
   return ok ? path : null;
 }
 
-export function loginHref(returnTo?: string | null): `/(auth)/login${string}` | '/(auth)/login' {
+export function loginHref(
+  returnTo?: string | null,
+  email?: string | null
+): `/(auth)/login${string}` | '/(auth)/login' {
   const safe = sanitizeAuthReturnTo(returnTo);
-  if (!safe) return '/(auth)/login';
-  return `/(auth)/login?returnTo=${encodeURIComponent(safe)}` as `/(auth)/login${string}`;
+  const params = new URLSearchParams();
+  if (safe) params.set('returnTo', safe);
+  const em = typeof email === 'string' ? email.trim() : '';
+  if (em.includes('@')) params.set('email', em);
+  const qs = params.toString();
+  if (!qs) return '/(auth)/login';
+  return `/(auth)/login?${qs}` as `/(auth)/login${string}`;
 }
 
 export function navigateAfterAuth(returnTo?: string | string[] | null) {

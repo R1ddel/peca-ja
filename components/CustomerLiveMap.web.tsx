@@ -1,5 +1,5 @@
 /**
- * Acompanhamento do motoboy na web — Google Maps dentro do app.
+ * Acompanhamento do motoboy na web — Google Maps dentro do Peça Já.
  */
 import React, { useMemo } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator } from 'react-native';
@@ -33,7 +33,7 @@ function shopOf(order: Order): LatLng {
   return resolveBusinessCoords(order.businessId, order.businessName);
 }
 
-export function CustomerLiveMap({ order, viewer = 'customer', height = 240 }: Props) {
+export function CustomerLiveMap({ order, viewer = 'customer', height = 280 }: Props) {
   const live = useDriverLivePosition(order.driverId);
   const driverPos = live
     ? { latitude: live.latitude, longitude: live.longitude }
@@ -98,7 +98,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     backgroundColor: '#fff',
     borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderColor: theme.colors.border,
   },
   head: {
     flexDirection: 'row',
@@ -107,19 +107,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 10,
   },
-  headTitle: {
-    flex: 1,
-    fontSize: 15,
-    fontWeight: '700',
-    color: theme.colors.text,
-  },
-  headMeta: { fontSize: 11, color: theme.colors.textMuted },
-  pad: { padding: 10, paddingTop: 0 },
+  headTitle: { flex: 1, fontWeight: '800', color: theme.colors.text },
+  headMeta: { fontSize: 12, color: theme.colors.textMuted, fontWeight: '600' },
+  pad: { paddingHorizontal: 10, paddingBottom: 12 },
   source: {
     color: theme.colors.textMuted,
     fontSize: 12,
     fontWeight: '600',
     paddingHorizontal: 14,
-    paddingBottom: 10,
+    paddingBottom: 12,
   },
 });

@@ -5,7 +5,7 @@
 import { POST as postPix } from '@/app/api/payments/pix+api';
 import { GET as getPayment } from '@/app/api/payments/[id]+api';
 import { POST as postWithdraw } from '@/app/api/payments/withdraw+api';
-import { POST as postWebhook } from '@/app/api/payments/webhook+api';
+import { GET as getWebhook, POST as postWebhook } from '@/app/api/payments/webhook+api';
 import { POST as postCardCharge } from '@/app/api/payments/card/charge+api';
 import { POST as postCardSave } from '@/app/api/payments/card/save+api';
 import { POST as postRefund } from '@/app/api/payments/refund+api';
@@ -13,6 +13,7 @@ import { POST as postOrderCredit } from '@/app/api/payments/order-credit+api';
 import { POST as postSplitRelease } from '@/app/api/payments/split-release+api';
 import { POST as postPayoutProfile } from '@/app/api/payments/payout-profile+api';
 import { POST as postPlanStatus } from '@/app/api/payments/plan-status+api';
+import { POST as postPlanGrant } from '@/app/api/payments/plan-grant+api';
 
 function json(data: unknown, status = 200) {
   return Response.json(data, { status });
@@ -67,8 +68,16 @@ export async function handlePaymentsRequest(request: Request): Promise<Response 
     return postWebhook(request);
   }
 
+  if (path === '/api/payments/webhook' && method === 'GET') {
+    return getWebhook();
+  }
+
   if (path === '/api/payments/plan-status' && method === 'POST') {
     return postPlanStatus(request);
+  }
+
+  if (path === '/api/payments/plan-grant' && method === 'POST') {
+    return postPlanGrant(request);
   }
 
   if (path === '/api/payments/card/charge' && method === 'POST') {
@@ -92,6 +101,7 @@ export async function handlePaymentsRequest(request: Request): Promise<Response 
       'payout-profile',
       'webhook',
       'plan-status',
+      'plan-grant',
       'card',
     ]);
     if (!reserved.has(id.toLowerCase())) {

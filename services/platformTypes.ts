@@ -35,6 +35,29 @@ export type PayoutProfile = {
   updatedAt: string;
 };
 
+/**
+ * Saque aguardando Pix manual (enquanto Payouts MP não libera).
+ * Ledger já debitou; ops manda o Pix e marca como pago.
+ */
+export type ManualWithdrawRequest = {
+  id: string;
+  ownerType: 'merchant' | 'driver';
+  ownerId: string;
+  amount: number;
+  pixKey: string;
+  pixKeyType: PayoutProfile['pixKeyType'];
+  holderName: string;
+  document: string;
+  label?: string;
+  status: 'pending' | 'paid' | 'cancelled';
+  createdAt: string;
+  paidAt?: string;
+  paidByUserId?: string;
+  /** ID/comprovante do Pix no MP (anti-duplicidade) */
+  receipt?: string;
+  note?: string;
+};
+
 export type LedgerEntry = {
   id: string;
   ownerType: 'merchant' | 'driver' | 'platform';
@@ -227,6 +250,8 @@ export type PlatformState = {
   ledger: LedgerEntry[];
   /** Chaves Pix da loja e do entregador para o repasse do gateway. */
   payoutProfiles?: PayoutProfile[];
+  /** Fila de saques manuais (ops liquida Pix e marca pago). */
+  manualWithdrawals?: ManualWithdrawRequest[];
   tickets: SupportTicket[];
   chats: Record<string, unknown[]>;
   /** Command Center */
@@ -314,6 +339,20 @@ export type PlatformAction =
       id: string;
       status?: SupportTicket['status'];
       reply?: string;
+    }
+  | {
+      action: 'support_approve_driver';
+      pin: string;
+      /** Se omitido, aprova todos os entregadores pending com termo. */
+      email?: string;
+      applicationId?: string;
+    }
+  | {
+      action: 'support_order_ready';
+      pin: string;
+      orderId: string;
+      /** Ex.: da_driver_xxx — oferta direta ao entregador. */
+      offerToFleetId?: string;
     }
   | {
       action: 'upsert_chat_message';
@@ -427,6 +466,22 @@ export type PlatformAction =
       kind: 'credit' | 'debit' | 'adjust';
       note: string;
       reason: string;
+    }
+  | {
+      action: 'admin_withdrawals_list';
+      token: string;
+      status?: ManualWithdrawRequest['status'] | 'all';
+    }
+  | {
+      action: 'admin_refunds_list';
+      token: string;
+    }
+  | {
+      action: 'admin_withdrawal_mark_paid';
+      token: string;
+      id: string;
+      note?: string;
+      receipt?: string;
     }
   | {
       action: 'admin_list_applications';

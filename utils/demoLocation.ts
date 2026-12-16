@@ -55,21 +55,47 @@ export function isSharedPublicWeb(): boolean {
   return true;
 }
 
-/** Demo de cidade só em desenvolvimento. */
+function isTestCatalog29Env(): boolean {
+  return (process.env.EXPO_PUBLIC_TEST_CATALOG_29 || '').trim() === '1';
+}
+
+/** Pack gitignored com ENABLE=true — funciona mesmo se o .env não for inlined no export web. */
+function isTestCatalog29FileEnabled(): boolean {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('../data/testCatalog29') as {
+      TEST_CATALOG_29_ENABLE?: boolean;
+      TEST_SHOPS_29?: unknown[];
+    };
+    return !!mod.TEST_CATALOG_29_ENABLE && (mod.TEST_SHOPS_29?.length ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isTestCatalog29Active(): boolean {
+  return isTestCatalog29Env() || isTestCatalog29FileEnabled();
+}
+
+/** Demo de cidade só em desenvolvimento / flags de teste. */
 export function isDemoCityAllowed(): boolean {
   if (typeof __DEV__ !== 'undefined' && __DEV__) return true;
+  if (isTestCatalog29Active()) return true;
   return (process.env.EXPO_PUBLIC_ALLOW_DEMO_CITY || '').trim() === '1';
 }
 
 function envDemoId(): DemoLocationId | null {
   if (!isDemoCityAllowed()) return null;
   const raw = (process.env.EXPO_PUBLIC_DEMO_LOCATION || '').trim().toLowerCase();
-  if (!raw || raw === '0' || raw === 'off' || raw === 'false') return null;
+  if (!raw || raw === '0' || raw === 'off' || raw === 'false') {
+    // Catálogo de teste 29 lojas → Mucugê por padrão (evita home vazia no hosting).
+    return isTestCatalog29Active() ? 'mucuge' : null;
+  }
   if (raw === 'capao' || raw === 'vale-do-capao' || raw === 'vale_do_capao') {
     return 'vale-do-capao';
   }
   if (raw === 'mucuge') return 'mucuge';
-  return null;
+  return isTestCatalog29Active() ? 'mucuge' : null;
 }
 
 function parseStoredId(raw: string): DemoLocationId | null {
@@ -112,18 +138,23 @@ export async function hydrateDemoLocation(): Promise<DemoLocation | null> {
     const stored = await AsyncStorage.getItem(STORAGE_KEY);
     if (stored === null) {
       cachedId = envDemoId();
-      // Web dev: sem GPS, catálogo demo evita home vazia nos testes no browser.
+      // Web / teste: sem GPS, catálogo demo evita home vazia.
       if (
         !cachedId &&
-        typeof __DEV__ !== 'undefined' &&
-        __DEV__ &&
-        Platform.OS === 'web'
+        Platform.OS === 'web' &&
+        (isTestCatalog29Active() ||
+          (typeof __DEV__ !== 'undefined' && __DEV__))
       ) {
         cachedId = 'mucuge';
         await AsyncStorage.setItem(STORAGE_KEY, 'mucuge');
       }
     } else {
       cachedId = parseStoredId(stored);
+      // Pack de teste: não ficar preso em "off" / GPS vazio no hosting.
+      if (!cachedId && isTestCatalog29Active()) {
+        cachedId = envDemoId() || 'mucuge';
+        await AsyncStorage.setItem(STORAGE_KEY, String(cachedId));
+      }
     }
   } catch {
     cachedId = envDemoId();

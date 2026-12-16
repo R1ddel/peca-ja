@@ -370,7 +370,7 @@ export function DriverRouteMap({
           >
             <Ionicons name="navigate" size={18} color="#fff" />
             <Text style={styles.navBtnText}>
-              Abrir navegação · Waze
+              Abrir navegação no Peça Já
             </Text>
           </TouchableOpacity>
         )

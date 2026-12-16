@@ -25,6 +25,7 @@ import { theme } from '@/constants/theme';
 import {
   countOrderItemUnits,
   customerSubtotalFromMerchant,
+  DELIVERY_FEE_MIN,
   resolveDeliveryFee,
   resolvePlatformFee,
 } from '@/constants/pricing';
@@ -74,12 +75,13 @@ import { getClosedBannerText } from '@/utils/businessHours';
 import { loginHref } from '@/utils/authReturnTo';
 import { offersForCheckout } from '@/utils/paymentMethods';
 import { useMerchantShopRevision } from '@/hooks/useMerchantShopRevision';
+import { getPlatformToken } from '@/services/platformSession';
 
 export default function CheckoutScreen() {
   const rootNavigationState = useRootNavigationState();
   const navigationReady = Boolean(rootNavigationState?.key);
   const { items, subtotal, businessId, clearCart } = useCart();
-  const { user } = useAuth();
+  const { user, cloudAuth } = useAuth();
   const { createOrder } = useOrders();
   const [address, setAddress] = useState(user?.address ?? '');
   const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>([]);
@@ -256,6 +258,16 @@ export default function CheckoutScreen() {
 
   const freightPending = gpsLoading && !priced.freeDeliveryApplied;
 
+  // Se o frete GPS mudar com o modal Pix aberto, atualiza o input para regenerar a cobrança.
+  useEffect(() => {
+    if (!pixVisible) return;
+    setPixInput((prev) => {
+      if (!prev) return prev;
+      if (prev.deliveryFeeOverride === priced.deliveryFee) return prev;
+      return { ...prev, deliveryFeeOverride: priced.deliveryFee };
+    });
+  }, [pixVisible, priced.deliveryFee]);
+
   const selectedCard = useMemo(
     () => cards.find((c) => c.id === selectedCardId) ?? null,
     [cards, selectedCardId]
@@ -323,7 +335,11 @@ export default function CheckoutScreen() {
     loadActiveBenefits().then(setBenefits).catch(() => setBenefits({}));
   }, [items.length, subtotal]);
 
-  const captureDeliveryGps = useCallback(async (): Promise<boolean> => {
+  /** Retorna frete GPS (R$) e se o pin de entrega ficou pronto. */
+  const captureDeliveryGps = useCallback(async (): Promise<{
+    ready: boolean;
+    fee: number;
+  }> => {
     setGpsLoading(true);
     setGpsAdjustNote(null);
     try {
@@ -385,8 +401,8 @@ export default function CheckoutScreen() {
         setGpsReady(false);
         setCheckoutGps(null);
         checkoutGpsRef.current = null;
-        setGpsDeliveryFee(5);
-        return false;
+        setGpsDeliveryFee(DELIVERY_FEE_MIN);
+        return { ready: false, fee: DELIVERY_FEE_MIN };
       }
 
       const merchant = await resolveMerchantPinForBusinessId(business?.id || '');
@@ -413,13 +429,13 @@ export default function CheckoutScreen() {
       if (result.usedGpsPricing) {
         setGpsAdjustNote(gpsFreightAdjustMessage(result));
       }
-      return true;
+      return { ready: pinFromFix || Boolean(nextGps.businessLatitude), fee: result.fee };
     } catch {
       setGpsReady(false);
       setCheckoutGps(null);
       checkoutGpsRef.current = null;
-      setGpsDeliveryFee(5);
-      return false;
+      setGpsDeliveryFee(DELIVERY_FEE_MIN);
+      return { ready: false, fee: DELIVERY_FEE_MIN };
     } finally {
       setGpsLoading(false);
     }
@@ -692,18 +708,18 @@ export default function CheckoutScreen() {
   }
 
   async function handlePlaceOrder() {
-    const payingWithPix =
-      (paymentMethods.find((method) => method.id === paymentMethod) ?? paymentMethods[0])?.kind ===
-      'pix';
-    if (freightPending && !payingWithPix) {
+    // Pix também espera o frete GPS — senão a cobrança nasce com R$ 5 e não atualiza.
+    if (freightPending) {
       Alert.alert('Aguarde', 'Estamos calculando a taxa de entrega pelo GPS.');
       return;
     }
     if (!user) {
-      Alert.alert('Login necessário', 'Entre na conta para finalizar o pedido.', [
-        { text: 'Cancelar', style: 'cancel' },
-        { text: 'Entrar', onPress: () => router.push(loginHref('/checkout') as any) },
-      ]);
+      router.push(loginHref('/checkout') as any);
+      return;
+    }
+    const platformToken = await getPlatformToken();
+    if (!platformToken || !cloudAuth) {
+      router.push(loginHref('/checkout', user.email) as any);
       return;
     }
     if (business && !business.isOpen) {
@@ -723,7 +739,36 @@ export default function CheckoutScreen() {
     }
 
     if (selected.kind === 'pix') {
-      if (!checkoutGpsRef.current) void captureDeliveryGps();
+      // Garante GPS/frete antes de gerar o QR — evita Pix com frete mínimo stale.
+      let justCapturedFee: number | null = null;
+      if (!checkoutGpsRef.current || gpsDeliveryFee == null) {
+        const captured = await captureDeliveryGps();
+        justCapturedFee = captured.fee;
+        if (!captured.ready && !checkoutGpsRef.current && !priced.freeDeliveryApplied) {
+          Alert.alert(
+            'GPS necessário',
+            'Não deu para calcular o frete. Ative a localização e toque de novo em Pagar.',
+            [
+              { text: 'Cancelar', style: 'cancel' },
+              {
+                text: gpsCanAsk ? 'Tentar de novo' : 'Abrir ajustes',
+                onPress: () => {
+                  if (!gpsCanAsk) void openSystemSettings();
+                  else void captureDeliveryGps();
+                },
+              },
+            ]
+          );
+          return;
+        }
+      }
+      // Frete fresco do await (state React pode estar stale) ou o da tela (já com cupom/absorção).
+      const deliveryFeeForPix =
+        priced.freeDeliveryApplied || (priced.merchantAbsorbsDelivery ?? 0) > 0
+          ? priced.deliveryFee
+          : justCapturedFee != null
+            ? justCapturedFee
+            : priced.deliveryFee;
       setPixInput({
         orderDraftId: draftId,
         businessId,
@@ -732,7 +777,7 @@ export default function CheckoutScreen() {
         customerEmail: user.email,
         subtotal,
         businessDeliveryFee: business.deliveryFee,
-        deliveryFeeOverride: priced.deliveryFee,
+        deliveryFeeOverride: deliveryFeeForPix,
         discount:
           priced.discount + (priced.couponDiscount ?? 0) > 0
             ? priced.discount + (priced.couponDiscount ?? 0)
@@ -879,6 +924,22 @@ export default function CheckoutScreen() {
   return (
     <MobileShell style={styles.screen}>
       <BackHeader title="Finalizar pedido" subtitle="Revise endereço e pagamento" variant="brand" />
+      {user && !cloudAuth ? (
+        <TouchableOpacity
+          style={styles.cloudBanner}
+          onPress={() => router.push(loginHref('/checkout', user.email) as any)}
+          activeOpacity={0.9}
+        >
+          <Ionicons name="cloud-offline-outline" size={20} color="#B45309" />
+          <View style={{ flex: 1 }}>
+            <Text style={styles.cloudBannerTitle}>Faça login para pagar</Text>
+            <Text style={styles.cloudBannerText}>
+              Entre na conta para gerar o Pix.
+            </Text>
+          </View>
+          <Text style={styles.cloudBannerCta}>Entrar</Text>
+        </TouchableOpacity>
+      ) : null}
       <View style={styles.container}>
         <ScrollView contentContainerStyle={styles.content}>
           <View style={styles.section}>
@@ -969,8 +1030,8 @@ export default function CheckoutScreen() {
                       await openSystemSettings();
                       return;
                     }
-                    const ok = await captureDeliveryGps();
-                    if (!ok) {
+                    const captured = await captureDeliveryGps();
+                    if (!captured.ready) {
                       Alert.alert(
                         'GPS',
                         'Não foi possível ligar a localização. Permita o acesso do Peça Já e tente de novo.',
@@ -1234,12 +1295,8 @@ export default function CheckoutScreen() {
                     : `Pedir • pagar na entrega ${formatPrice(priced.total)}`
             }
             onPress={handlePlaceOrder}
-            loading={loading || (freightPending && paymentMethods.find((method) => method.id === paymentMethod)?.kind !== 'pix')}
-            disabled={
-              (freightPending &&
-                paymentMethods.find((method) => method.id === paymentMethod)?.kind !== 'pix') ||
-              (business != null && !business.isOpen)
-            }
+            loading={loading || freightPending}
+            disabled={freightPending || (business != null && !business.isOpen)}
             size="lg"
           />
         </View>
@@ -1316,6 +1373,36 @@ const styles = StyleSheet.create({
     fontSize: theme.fontSize.lg,
     fontWeight: theme.fontWeight.bold,
     color: theme.colors.text,
+  },
+  cloudBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: theme.spacing.md,
+    marginTop: theme.spacing.sm,
+    marginBottom: theme.spacing.xs,
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+  },
+  cloudBannerTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#92400E',
+  },
+  cloudBannerText: {
+    fontSize: 12,
+    color: '#78350F',
+    lineHeight: 16,
+    marginTop: 2,
+  },
+  cloudBannerCta: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: theme.colors.primaryDark,
   },
   gpsBanner: {
     flexDirection: 'row',

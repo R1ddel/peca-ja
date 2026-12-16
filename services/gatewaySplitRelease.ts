@@ -34,13 +34,18 @@ function round2(n: number) {
   return Math.round(n * 100) / 100;
 }
 
-function partyNote(orderId: string, role: 'merchant' | 'driver') {
-  return `repasse ${role} ${orderId}`;
+function partyNote(orderId: string, role: 'merchant' | 'driver', payoutId?: string) {
+  const base = `repasse ${role} ${orderId}`;
+  return payoutId ? `${base} | ${payoutId}` : base;
 }
 
 function alreadyReleased(ledger: LedgerEntry[], orderId: string, role: 'merchant' | 'driver') {
+  const prefix = `repasse ${role} ${orderId}`;
   return ledger.some(
-    (e) => e.kind === 'withdraw' && e.orderId === orderId && (e.note || '') === partyNote(orderId, role)
+    (e) =>
+      e.kind === 'withdraw' &&
+      e.orderId === orderId &&
+      ((e.note || '') === prefix || (e.note || '').startsWith(`${prefix} |`))
   );
 }
 
@@ -66,9 +71,10 @@ async function rememberWithdraw(params: {
   amount: number;
   role: 'merchant' | 'driver';
   payoutId: string;
-}) {
-  if (params.amount < 0.01 || !params.ownerId) return;
-  await mutatePlatformState((state) => {
+}): Promise<boolean> {
+  if (params.amount < 0.01 || !params.ownerId) return false;
+  // Debita o ledger assim que o MP aceita o Pix-out — saldo disponível some na hora.
+  const saved = await mutatePlatformState((state) => {
     if (alreadyReleased(state.ledger, params.orderId, params.role)) {
       return { state, result: true };
     }
@@ -79,11 +85,12 @@ async function rememberWithdraw(params: {
       orderId: params.orderId,
       kind: 'withdraw',
       amount: round2(params.amount),
-      note: partyNote(params.orderId, params.role),
+      note: partyNote(params.orderId, params.role, params.payoutId),
       createdAt: new Date().toISOString(),
     };
     return { state: { ...state, ledger: [...state.ledger, entry] }, result: true };
   });
+  return Boolean(saved);
 }
 
 async function payParty(params: {
@@ -115,7 +122,8 @@ async function payParty(params: {
     if (payout.status === 'failed') {
       return { status: 'failed', simulated: payout.simulated, message: 'O Mercado Pago recusou o Pix.' };
     }
-    await rememberWithdraw({
+    // MP aceitou (paid/pending/processing): tira do saldo antes de qualquer tela de saque.
+    let debited = await rememberWithdraw({
       ownerType: params.role,
       ownerId: params.ownerId,
       orderId: params.orderId,
@@ -123,6 +131,30 @@ async function payParty(params: {
       role: params.role,
       payoutId: payout.payoutId,
     });
+    if (!debited) {
+      debited = await rememberWithdraw({
+        ownerType: params.role,
+        ownerId: params.ownerId,
+        orderId: params.orderId,
+        amount: params.amount,
+        role: params.role,
+        payoutId: payout.payoutId,
+      });
+    }
+    if (!debited) {
+      console.error(
+        '[gatewaySplit] Pix enviado mas ledger não debitou',
+        params.orderId,
+        params.role,
+        payout.payoutId
+      );
+      return {
+        status: 'pending',
+        simulated: payout.simulated,
+        message:
+          'Pix enviado no Mercado Pago, mas o saldo do app não baixou. Não peça saque de novo — suporte precisa conciliar.',
+      };
+    }
     const status: SplitPartyStatus = payout.status === 'paid' ? 'paid' : 'pending';
     return {
       status,

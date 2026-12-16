@@ -505,6 +505,159 @@ export async function handleAdminPlatformAction(
     };
   }
 
+  if (action.action === 'admin_withdrawals_list') {
+    const state = await loadAdminView(action);
+    const user = requireUser(state, action.token);
+    const gate = requirePerm(user, 'financial');
+    if (!gate.ok) return gate;
+    const wanted = action.status || 'pending';
+    let rows = [...(state.manualWithdrawals || [])].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+    if (wanted !== 'all') {
+      rows = rows.filter((r) => r.status === wanted);
+    }
+    const shopName = (id: string) =>
+      state.shops.find((s) => s.businessId === id)?.name || id;
+    const userName = (id: string) => {
+      const u = state.users.find((x) => x.id === id);
+      return u?.name || u?.email || id;
+    };
+    return {
+      ok: true,
+      withdrawals: rows.map((r) => ({
+        ...r,
+        displayName:
+          r.ownerType === 'merchant' ? shopName(r.ownerId) : userName(r.ownerId),
+        paidByName: r.paidByUserId ? userName(r.paidByUserId) : undefined,
+      })),
+    };
+  }
+
+  if (action.action === 'admin_refunds_list') {
+    const state = await loadAdminView(action);
+    const user = requireUser(state, action.token);
+    const gate = requirePerm(user, 'financial');
+    if (!gate.ok) return gate;
+    const shopName = (id: string) => state.shops.find((s) => s.businessId === id)?.name || id;
+    const userName = (id?: string) => {
+      if (!id) return '';
+      const u = state.users.find((x) => x.id === id);
+      return u?.name || u?.email || id;
+    };
+    const map = (o: (typeof state.orders)[number]) => ({
+      orderId: o.id,
+      shopName: shopName(o.businessId) || o.businessName,
+      customerName: o.customerName || userName(o.userId),
+      total: o.total,
+      status: o.status,
+      paymentId: o.paymentId || '',
+      paymentProvider: o.paymentProvider || '',
+      paymentConfirmed: !!o.paymentConfirmed,
+      createdAt: o.createdAt,
+      cancelReason: o.cancelReason || '',
+      cancelledBy: o.cancelledBy || '',
+      refundStatus: o.refundStatus || '',
+      refundId: o.refundId || '',
+      refundMessage: o.refundMessage || '',
+      refundAt: o.refundAt || '',
+    });
+    const refunded = state.orders
+      .filter((o) => ['processing', 'confirmed', 'failed'].includes(String(o.refundStatus || '')))
+      .sort((a, b) => new Date(b.refundAt || b.updatedAt).getTime() - new Date(a.refundAt || a.updatedAt).getTime())
+      .map(map);
+    const since = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    const eligible = state.orders
+      .filter(
+        (o) =>
+          o.paymentConfirmed &&
+          !!o.paymentId &&
+          !String(o.paymentId).match(/^(mock_|local_|sim_)/) &&
+          !['processing', 'confirmed'].includes(String(o.refundStatus || '')) &&
+          new Date(o.createdAt).getTime() >= since
+      )
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 60)
+      .map(map);
+    return { ok: true, refunds: refunded, eligible };
+  }
+
+  if (action.action === 'admin_withdrawal_mark_paid') {
+    const state0 = await loadAdminView(action);
+    const actor = requireUser(state0, action.token);
+    const gate = requirePerm(actor, 'financial');
+    if (!gate.ok) return gate;
+    const id = String(action.id || '').trim();
+    if (!id) return { ok: false, code: 'VALIDATION', message: 'id obrigatório.' };
+
+    return mutatePlatformState((state) => {
+      const list = [...(state.manualWithdrawals || [])];
+      const idx = list.findIndex((r) => r.id === id);
+      if (idx < 0) {
+        return {
+          state,
+          result: { ok: false as const, code: 'NOT_FOUND', message: 'Saque não encontrado.' },
+        };
+      }
+      const cur = list[idx];
+      if (cur.status === 'paid') {
+        return { state, result: { ok: true as const, withdrawal: cur, idempotent: true } };
+      }
+      if (cur.status !== 'pending') {
+        return {
+          state,
+          result: {
+            ok: false as const,
+            code: 'STATUS',
+            message: `Saque está ${cur.status}.`,
+          },
+        };
+      }
+      const receipt = String(action.receipt || '').trim().slice(0, 80);
+      if (receipt) {
+        const dup = list.find(
+          (r) => r.id !== id && r.status === 'paid' && (r.receipt || '').toLowerCase() === receipt.toLowerCase()
+        );
+        if (dup) {
+          return {
+            state,
+            result: {
+              ok: false as const,
+              code: 'DUPLICATE_RECEIPT',
+              message: `Esse comprovante já foi usado no saque ${dup.id}. Confira pra não pagar em dobro.`,
+            },
+          };
+        }
+      }
+      const next = {
+        ...cur,
+        status: 'paid' as const,
+        paidAt: new Date().toISOString(),
+        paidByUserId: actor!.id,
+        ...(receipt ? { receipt } : {}),
+        note: String(action.note || cur.note || 'Pix manual confirmado'),
+      };
+      list[idx] = next;
+      let nextState: PlatformState = {
+        ...state,
+        manualWithdrawals: list,
+        ledger: state.ledger.map((e) =>
+          e.id === id ? { ...e, note: `Saque Pix manual pago ${id}` } : e
+        ),
+      };
+      nextState = appendAuditLog(nextState, {
+        ...auditActor(actor!),
+        action: 'withdrawal.mark_paid',
+        entityType: 'manual_withdrawal',
+        entityId: id,
+        after: { amount: next.amount, ownerType: next.ownerType, ownerId: next.ownerId },
+        reason: next.note,
+        result: 'success',
+      });
+      return { state: nextState, result: { ok: true as const, withdrawal: next } };
+    });
+  }
+
   if (action.action === 'admin_ledger_adjust') {
     const state0 = await loadAdminView(action);
     const actor = requireUser(state0, action.token);

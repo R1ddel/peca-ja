@@ -1,6 +1,6 @@
 /**
- * Google Maps ativo dentro do app (web via iframe embed).
- * Coordenadas vão no URL — o pin marca o lugar certo.
+ * Google Maps embutido no Peça Já (iframe).
+ * Mesmo visual do Maps, sem abrir app externo.
  */
 import React, { createElement, useMemo } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
@@ -11,7 +11,6 @@ import {
   googleMapsEmbedUrl,
   type MapPoint,
 } from '@/utils/googleMapsEmbed';
-import { openGoogleToPlace, openWazeToPlace } from '@/utils/openMaps';
 
 type Props = {
   center: MapPoint;
@@ -20,10 +19,11 @@ type Props = {
   height?: number;
   loading?: boolean;
   error?: string | null;
-  /** Se informado, mostra rota center → destination */
+  /** Se informado, mostra rota center → destination no Maps */
   destination?: MapPoint | null;
   destinationLabel?: string;
   onRefresh?: () => void;
+  /** @deprecated Mantido por compat — não abre app externo. */
   preferWazeNav?: boolean;
 };
 
@@ -31,50 +31,34 @@ export function InAppGoogleMap({
   center,
   label = 'Você',
   cityLabel,
-  height = 220,
+  height = 280,
   loading = false,
   error = null,
   destination = null,
   destinationLabel = 'Destino',
   onRefresh,
-  preferWazeNav = false,
 }: Props) {
   const src = useMemo(() => {
     if (destination) {
       return googleMapsEmbedDirectionsUrl(center, destination, {
         label: destinationLabel,
+        zoom: 15,
       });
     }
     return googleMapsEmbedUrl(center, { zoom: 16, label });
   }, [center, destination, destinationLabel, label]);
-
-  const navTarget = destination || center;
-  const navLabel = destination ? destinationLabel : label;
-
-  async function openNav() {
-    const place = {
-      latitude: navTarget.latitude,
-      longitude: navTarget.longitude,
-      label: navLabel,
-      address: cityLabel || navLabel,
-    };
-    if (preferWazeNav) {
-      try {
-        await openWazeToPlace(place);
-        return;
-      } catch {
-        /* cai no Google */
-      }
-    }
-    await openGoogleToPlace(place);
-  }
 
   return (
     <View style={styles.card}>
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <Ionicons name="map" size={16} color={theme.colors.primary} />
-          <Text style={styles.title}>{cityLabel || label}</Text>
+          <Text style={styles.title} numberOfLines={1}>
+            {cityLabel || label}
+          </Text>
+        </View>
+        <View style={styles.badge}>
+          <Text style={styles.badgeText}>Maps · Peça Já</Text>
         </View>
         {onRefresh ? (
           <TouchableOpacity onPress={onRefresh} hitSlop={10} activeOpacity={0.7}>
@@ -98,7 +82,8 @@ export function InAppGoogleMap({
           createElement('iframe', {
             title: 'Google Maps · Peça Já',
             src,
-            allow: 'geolocation; fullscreen',
+            allow: 'geolocation; fullscreen; accelerometer',
+            allowFullScreen: true,
             referrerPolicy: 'no-referrer-when-downgrade',
             style: {
               border: 0,
@@ -110,29 +95,11 @@ export function InAppGoogleMap({
         )}
       </View>
 
-      <View style={styles.actions}>
-        <TouchableOpacity style={styles.btnGoogle} onPress={() => void openNav()} activeOpacity={0.9}>
-          <Ionicons name="navigate" size={18} color="#fff" />
-          <Text style={styles.btnGoogleText}>
-            {destination ? 'Abrir rota no Google Maps' : 'Abrir no Google Maps'}
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.btnWaze}
-          onPress={() =>
-            void openWazeToPlace({
-              latitude: navTarget.latitude,
-              longitude: navTarget.longitude,
-              label: navLabel,
-              address: cityLabel || navLabel,
-            })
-          }
-          activeOpacity={0.9}
-        >
-          <Ionicons name="navigate-circle" size={18} color="#0B1C2D" />
-          <Text style={styles.btnWazeText}>Tentar no Waze</Text>
-        </TouchableOpacity>
-      </View>
+      <Text style={styles.hint}>
+        {destination
+          ? 'Rota no Google Maps, dentro do Peça Já — arraste e dê zoom aqui.'
+          : 'Mapa Google dentro do Peça Já — arraste e dê zoom aqui.'}
+      </Text>
     </View>
   );
 }
@@ -149,7 +116,7 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    gap: 8,
   },
   headerLeft: { flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 },
   title: {
@@ -157,6 +124,17 @@ const styles = StyleSheet.create({
     fontSize: theme.fontSize.md,
     fontWeight: theme.fontWeight.bold,
     color: theme.colors.text,
+  },
+  badge: {
+    backgroundColor: '#E8F0FE',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  badgeText: {
+    color: '#1A73E8',
+    fontSize: 11,
+    fontWeight: '800',
   },
   mapBox: {
     borderRadius: 14,
@@ -177,25 +155,10 @@ const styles = StyleSheet.create({
     fontSize: theme.fontSize.sm,
     textAlign: 'center',
   },
-  actions: { gap: 8 },
-  btnGoogle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: theme.colors.primary,
-    borderRadius: 12,
-    paddingVertical: 12,
+  hint: {
+    color: theme.colors.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
   },
-  btnGoogleText: { color: '#fff', fontWeight: '800', fontSize: 14 },
-  btnWaze: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: '#33CCFF',
-    borderRadius: 12,
-    paddingVertical: 11,
-  },
-  btnWazeText: { color: '#0B1C2D', fontWeight: '800', fontSize: 14 },
 });

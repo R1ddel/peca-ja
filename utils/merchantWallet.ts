@@ -15,7 +15,7 @@ import {
 /** Mínimo por saque (R$). */
 export const WALLET_MIN_WITHDRAW = MERCHANT_MIN_WITHDRAW;
 
-/** No máximo 1 saque por dia (calendário local). */
+/** Máximo de saques por dia (calendário local). */
 export const WALLET_MAX_WITHDRAWS_PER_DAY = MERCHANT_MAX_WITHDRAWS_PER_DAY;
 
 export type PixKeyType = 'cpf' | 'cnpj' | 'email' | 'phone' | 'random';
@@ -370,6 +370,83 @@ export async function recoverCashFeeDebtInWallet(
   return next;
 }
 
+function hasOpenGatewayAutoWithdraw(wallet: MerchantWallet, orderId: string): boolean {
+  return wallet.entries.some(
+    (e) =>
+      e.type === 'withdrawal' &&
+      e.orderId === orderId &&
+      (e.status === 'pending' || e.status === 'paid') &&
+      (e.id === `gw_${orderId}` || (e.description || '').includes('Repasse automático'))
+  );
+}
+
+/**
+ * Depois do gateway enviar o Pix da loja: credita e já debita o mesmo valor.
+ * Assim o "saldo disponível" não fica sacável de novo no app.
+ */
+export async function settleMerchantWalletAfterGatewaySplit(
+  order: Order,
+  split: NonNullable<Order['gatewaySplit']>
+): Promise<MerchantWallet | null> {
+  if (order.status !== 'entregue' || !order.businessId) return null;
+  const status = split.merchantStatus;
+  if (status !== 'paid' && status !== 'pending') return null;
+
+  const amount = round2(
+    typeof split.merchantAmount === 'number' && split.merchantAmount > 0
+      ? split.merchantAmount
+      : order.establishmentAmount ?? 0
+  );
+  if (amount < 0.01) return null;
+
+  const all = await loadAll();
+  let wallet = all.find((w) => w.businessId === order.businessId);
+  if (!wallet) {
+    wallet = emptyWallet(order.businessId, order.businessId);
+    all.unshift(wallet);
+  }
+  if (hasOpenGatewayAutoWithdraw(wallet, order.id)) return wallet;
+
+  const label =
+    order.shopOrderNumber != null ? `#${order.shopOrderNumber}` : order.id.slice(-6);
+  const now = new Date().toISOString();
+  const nextEntries = [...wallet.entries];
+
+  if (!hasOpenCredit(wallet, order.id)) {
+    nextEntries.unshift({
+      id: `cr_${order.id}`,
+      businessId: order.businessId,
+      type: 'credit',
+      amount,
+      orderId: order.id,
+      shopOrderNumber: order.shopOrderNumber,
+      description: `Pedido ${label} entregue`,
+      createdAt: now,
+    });
+  }
+
+  nextEntries.unshift({
+    id: `gw_${order.id}`,
+    businessId: order.businessId,
+    type: 'withdrawal',
+    amount,
+    orderId: order.id,
+    shopOrderNumber: order.shopOrderNumber,
+    description: `Repasse automático Pix · pedido ${label}`,
+    createdAt: now,
+    status: status === 'paid' ? 'paid' : 'pending',
+    paidAt: status === 'paid' ? now : null,
+  });
+
+  const next: MerchantWallet = {
+    ...wallet,
+    entries: nextEntries,
+    updatedAt: now,
+  };
+  await saveAll(all.map((w) => (w.businessId === order.businessId ? next : w)));
+  return next;
+}
+
 /**
  * Credita establishmentAmount só depois da entrega confirmada.
  * Idempotente por orderId.
@@ -380,6 +457,12 @@ export async function creditOrderToWallet(order: Order): Promise<MerchantWallet 
 
   if (order.settlementMerchantPaidViaMp) {
     return recoverCashFeeDebtInWallet(order);
+  }
+
+  // Já foi pago pelo gateway — não deixa saldo "disponível" de novo.
+  const auto = order.gatewaySplit?.merchantStatus;
+  if (auto === 'paid' || auto === 'pending') {
+    return settleMerchantWalletAfterGatewaySplit(order, order.gatewaySplit!);
   }
 
   if (!orderEligibleForCredit(order)) return null;
@@ -547,7 +630,12 @@ export async function syncWalletFromOrders(
       continue;
     }
     if (orderEligibleForCredit(order)) {
-      await creditOrderToWallet(order);
+      const auto = order.gatewaySplit?.merchantStatus;
+      if ((auto === 'paid' || auto === 'pending') && order.gatewaySplit) {
+        await settleMerchantWalletAfterGatewaySplit(order, order.gatewaySplit);
+      } else {
+        await creditOrderToWallet(order);
+      }
     }
   }
   return (await getWallet(businessId))!;

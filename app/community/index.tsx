@@ -76,16 +76,6 @@ export default function CommunityScreen() {
       <BackHeader title="Comunidade" fallbackHref="/(tabs)/profile" variant="brand" />
 
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-        <FadeInUp delay={20}>
-          <View style={styles.experimentalBanner}>
-            <Ionicons name="flask-outline" size={18} color="#B45309" />
-            <Text style={styles.experimentalBannerText}>
-              Recurso experimental — ranking e perfis são demonstração. Pontos e benefícios reais ficam no
-              Clube Peça Já, no Perfil.
-            </Text>
-          </View>
-        </FadeInUp>
-
         <FadeInUp delay={40}>
           <ClientOfTheWeekCard
             state={weekState}
@@ -96,10 +86,6 @@ export default function CommunityScreen() {
         <FadeInUp delay={80}>
           <View style={styles.hero}>
             <Text style={styles.heroTitle}>Comunidade Peça Já</Text>
-            <Text style={styles.heroSub}>
-              Espaço experimental — ranking e perfis ainda são demonstração. O clube de pontos no
-              Perfil é o benefício real.
-            </Text>
           </View>
         </FadeInUp>
 
