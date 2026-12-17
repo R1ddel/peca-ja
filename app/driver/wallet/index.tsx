@@ -24,6 +24,7 @@ import {
   driverAvailableBalance,
   driverTotalEarned,
   driverTotalWithdrawn,
+  driverWithdrawableBalance,
   syncDriverWalletFromOrders,
 } from '@/utils/driverWallet';
 import { executeDriverWithdraw } from '@/services/driverWithdraw';
@@ -104,11 +105,7 @@ export default function DriverWalletScreen() {
       );
       return;
     }
-    const localBal = driverAvailableBalance(wallet);
-    const bal =
-      ledgerBalance != null && ledgerBalance >= 0
-        ? Math.min(localBal, ledgerBalance)
-        : localBal;
+    const bal = driverWithdrawableBalance(wallet, ledgerBalance);
     if (bal < DRIVER_MIN_WITHDRAW) {
       Alert.alert('Saque', `Mínimo ${formatPrice(DRIVER_MIN_WITHDRAW)}.`);
       return;
@@ -186,12 +183,11 @@ export default function DriverWalletScreen() {
   }
 
   const localBal = driverAvailableBalance(wallet);
-  const bal =
-    ledgerBalance != null && Number.isFinite(ledgerBalance)
-      ? Math.min(localBal, Math.max(0, ledgerBalance))
-      : localBal;
+  const bal = driverWithdrawableBalance(wallet, ledgerBalance);
   const earned = driverTotalEarned(wallet);
   const withdrawn = driverTotalWithdrawn(wallet);
+  const cloudBehind =
+    ledgerBalance != null && Number.isFinite(ledgerBalance) && ledgerBalance + 0.009 < localBal;
 
   return (
     <MobileShell style={styles.screen}>
@@ -208,16 +204,16 @@ export default function DriverWalletScreen() {
               {ledgerBalance != null ? (
                 <Text style={styles.heroStat}>Ledger nuvem {formatPrice(ledgerBalance)}</Text>
               ) : null}
-              {ledgerBalance != null && localBal >= 0.01 && ledgerBalance + 0.009 < localBal ? (
-                <Text style={[styles.heroStat, { marginTop: 6 }]}>
-                  Extrato local {formatPrice(localBal)} · saque usa só o que está na nuvem. Puxe para
-                  atualizar; se continuar 0, a entrega ainda não creditou — abra de novo esta tela.
-                </Text>
-              ) : null}
               <View style={styles.heroStats}>
                 <Text style={styles.heroStat}>Ganho {formatPrice(earned)}</Text>
                 <Text style={styles.heroStat}>Sacado {formatPrice(withdrawn)}</Text>
               </View>
+              {cloudBehind ? (
+                <Text style={[styles.heroStat, { marginTop: 8 }]}>
+                  Extrato local {formatPrice(localBal)}. A nuvem ainda não espelhou o frete — o
+                  disponível usa o saldo deste aparelho.
+                </Text>
+              ) : null}
             </View>
 
             <View style={styles.rowBtns}>

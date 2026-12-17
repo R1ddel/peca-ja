@@ -178,8 +178,11 @@ export function withdrawableBalance(
   ledgerBalance?: number | null
 ): number {
   const local = availableBalance(wallet);
-  if (ledgerBalance == null || !Number.isFinite(ledgerBalance)) return local;
-  return round2(Math.min(local, Math.max(0, ledgerBalance)));
+  // Ledger ~0: não zerar a UI se o aparelho já creditou a venda (mesmo caso do entregador).
+  if (ledgerBalance == null || !Number.isFinite(ledgerBalance) || ledgerBalance < 0.01) {
+    return local;
+  }
+  return round2(Math.min(local, ledgerBalance));
 }
 
 /** Dívida de taxa em dinheiro ainda não coberta por créditos / recovery. */

@@ -121,6 +121,23 @@ export function driverAvailableBalance(wallet: DriverWallet | null | undefined):
   return round2(Math.max(0, bal));
 }
 
+/**
+ * Valor liberado pra sacar na UI.
+ * - Sem ledger / ledger ~0: usa a carteira local (crédito da entrega neste aparelho;
+ *   fila manual de Pix no HQ). Antes `Math.min(local, 0)` zerava a tela com extrato > 0.
+ * - Ledger > 0: teto da nuvem pra não sacar além do que a API reconhece.
+ */
+export function driverWithdrawableBalance(
+  wallet: DriverWallet | null | undefined,
+  ledgerBalance?: number | null
+): number {
+  const local = driverAvailableBalance(wallet);
+  if (ledgerBalance == null || !Number.isFinite(ledgerBalance) || ledgerBalance < 0.01) {
+    return local;
+  }
+  return round2(Math.min(local, ledgerBalance));
+}
+
 export function driverTotalEarned(wallet: DriverWallet | null | undefined): number {
   if (!wallet) return 0;
   let c = 0;
