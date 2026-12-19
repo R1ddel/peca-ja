@@ -1,30 +1,21 @@
 /**
- * Cobrança de teste (R$ 0,01) — DESLIGADA por padrão.
- * Só ativa em __DEV__ com EXPO_PUBLIC_ALLOW_TEST_PIX=1.
- * Assinatura de comerciante SEMPRE cobra o valor real (forceReal).
+ * Cobrança de pedidos usa sempre o valor real.
+ * O modo de R$ 0,01 fica desligado: o valor pago precisa conferir com o total do pedido.
+ * Assinatura de comerciante também cobra o valor real.
  */
-const ALLOW_TEST =
-  typeof __DEV__ !== 'undefined' &&
-  __DEV__ &&
-  (process.env.EXPO_PUBLIC_ALLOW_TEST_PIX || '').trim() === '1';
+export const TEST_PIX_AMOUNT_REAIS: number | null = null;
 
-/** null em produção / release. Em dev com flag: 0.01 */
-export const TEST_PIX_AMOUNT_REAIS: number | null = ALLOW_TEST ? 0.01 : null;
-
-/** True enquanto cobramos o valor de teste (ex.: R$ 0,01) em pedidos. */
+/** Modo de cobrança reduzida desligado. */
 export function isPixTestMode(): boolean {
-  return ALLOW_TEST && typeof TEST_PIX_AMOUNT_REAIS === 'number' && TEST_PIX_AMOUNT_REAIS > 0;
+  return false;
 }
 
 /**
- * @param forceReal — assinatura Peça Já / valores que não podem ser R$ 0,01
+ * @param _opts.forceReal — mantido para quem já chama com assinatura; o valor já é o real.
  */
 export function resolvePixChargeAmount(
   realTotal: number,
-  opts?: { forceReal?: boolean }
+  _opts?: { forceReal?: boolean }
 ): number {
-  if (!opts?.forceReal && isPixTestMode()) {
-    return Math.round(TEST_PIX_AMOUNT_REAIS! * 100) / 100;
-  }
   return Math.round(Math.max(0, realTotal) * 100) / 100;
 }
