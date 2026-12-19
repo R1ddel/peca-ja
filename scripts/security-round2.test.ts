@@ -385,6 +385,90 @@ await test('P0-5 pedido pago só grava depois do MP confirmar', async () => {
   }
 });
 
+await test('P0 mídia: upload sem sessão é recusado', async () => {
+  const { handleMediaRequest } = await import('../server/mediaHttp');
+  const tinyPng =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  let statusCode = 0;
+  const fakeRes = {
+    writeHead: (code: number) => {
+      statusCode = code;
+    },
+    end: () => {},
+  } as any;
+  const fakeReq = {
+    method: 'POST',
+    headers: { host: 'localhost:8787' },
+    socket: { remoteAddress: '203.0.113.80' },
+  } as any;
+  const handled = await handleMediaRequest(
+    fakeReq,
+    fakeRes,
+    new URL('http://localhost:8787/api/media/upload'),
+    JSON.stringify({ dataBase64: tinyPng, mimeType: 'image/png', kind: 'logo' })
+  );
+  assert.equal(handled, true);
+  assert.equal(statusCode, 401);
+});
+
+await test('P0 pedido: outro usuário não altera pedido alheio', async () => {
+  setMpPaidLookupForTests(async (id) => ({
+    id,
+    status: 'paid',
+    amount: 37,
+    externalReference: 'draft_sec',
+    rawStatus: 'processed',
+  }));
+  try {
+    const stamp = Date.now();
+    const owner = await handlePlatformAction({
+      action: 'register',
+      name: 'Dono',
+      email: `sec_owner_${stamp}@pecaja.local`,
+      phone: '11999999991',
+      password: 'senha123',
+      address: 'Mucugê',
+    });
+    const stranger = await handlePlatformAction({
+      action: 'register',
+      name: 'Estranho',
+      email: `sec_stranger_${stamp}@pecaja.local`,
+      phone: '11999999992',
+      password: 'senha123',
+      address: 'Mucugê',
+    });
+    assert.equal(owner.ok, true);
+    assert.equal(stranger.ok, true);
+    const order = paidOrderFixture(owner.user?.id || owner.userId, {
+      paymentId: `ORDTESTIDOR${stamp}`,
+      status: 'confirmado',
+    });
+    const created = await handlePlatformAction({
+      action: 'upsert_order',
+      token: owner.token,
+      order,
+    });
+    assert.equal(created.ok, true);
+    const hijack = await handlePlatformAction({
+      action: 'upsert_order',
+      token: stranger.token,
+      order: { ...order, status: 'cancelado', userId: stranger.user?.id || stranger.userId },
+    });
+    assert.equal(hijack.ok, false);
+    assert.equal(hijack.code, 'AUTH');
+    const still = await handlePlatformAction({
+      action: 'get_order',
+      token: owner.token,
+      id: order.id,
+    });
+    assert.equal(still.ok, true);
+    assert.equal(still.order?.status, 'confirmado');
+  } finally {
+    setMpPaidLookupForTests(null);
+    setMpPaidSearchForTests(null);
+  }
+});
+
 console.log(`\n${passed} passou, ${failed} falhou`);
 if (failed) process.exit(1);
 }

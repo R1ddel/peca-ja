@@ -295,7 +295,7 @@ const server = http.createServer(async (req, res) => {
         ? await readBody(req)
         : '';
 
-    if (handleMediaRequest(req, res, url, raw)) {
+    if (await handleMediaRequest(req, res, url, raw)) {
       return;
     }
 

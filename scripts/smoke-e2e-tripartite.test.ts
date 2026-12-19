@@ -239,6 +239,56 @@ async function main() {
       `${menuItem.name} R$ ${menuItem.price}`
     );
 
+    // Platform: cadastro do lojista antes do upload (foto exige sessão)
+    let merchantToken = '';
+    try {
+      const regProbe = await handlePlatformAction({
+        action: 'register',
+        email: merchantApp.email,
+        password: 'teste1234',
+        name: merchantApp.ownerName,
+        phone: merchantApp.phone,
+      } as any);
+      merchantToken = String(regProbe?.token || '');
+      record(
+        '1d platform register (lojista como user)',
+        !!regProbe?.ok && !!merchantToken,
+        regProbe?.ok ? 'token ok' : String(regProbe?.message || regProbe?.code || 'fail')
+      );
+      if (merchantToken) {
+        const shopUp = await handlePlatformAction({
+          action: 'upsert_shop',
+          token: merchantToken,
+          shop: {
+            applicationId: merchantApp.id,
+            businessId: `partner_${merchantApp.id}`,
+            name: merchantApp.businessName,
+            description: 'Loja E2E',
+            category: 'Restaurante',
+            address: merchantApp.address,
+            image: '',
+            coverImage: '',
+            isOpen: true,
+            hours: '08:00-22:00',
+            deliveryTime: '30-45 min',
+            deliveryFee: 5,
+            minOrder: 0,
+            tags: [],
+            plan: 'essencial',
+            menu: [],
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            city: merchantApp.city,
+          },
+        } as any);
+        if (!shopUp?.ok) {
+          record('1d platform register (lojista como user)', false, String(shopUp?.message || 'loja'));
+        }
+      }
+    } catch (e) {
+      record('1d platform register (lojista como user)', false, (e as Error).message);
+    }
+
     // Upload mídia (API em memória via handler HTTP do servidor)
     try {
       const { handleMediaRequest } = await import('../server/mediaHttp');
@@ -254,8 +304,15 @@ async function main() {
           responseBody = typeof body === 'string' ? body : body ? body.toString('utf8') : '';
         },
       } as any;
-      const fakeReq = { method: 'POST', headers: { host: 'localhost:8787' } } as any;
-      const handled = handleMediaRequest(
+      const fakeReq = {
+        method: 'POST',
+        headers: {
+          host: 'localhost:8787',
+          authorization: merchantToken ? `Bearer ${merchantToken}` : '',
+        },
+        socket: { remoteAddress: '127.0.0.1' },
+      } as any;
+      const handled = await handleMediaRequest(
         fakeReq,
         fakeRes,
         new URL('http://localhost:8787/api/media/upload'),
@@ -280,24 +337,6 @@ async function main() {
       }
     } catch (e) {
       record('1c foto da loja / storage CDN', false, (e as Error).message);
-    }
-
-    // Platform: cadastro cliente (FS) — valida motor de auth
-    try {
-      const regProbe = await handlePlatformAction({
-        action: 'register',
-        email: merchantApp.email,
-        password: 'teste1234',
-        name: merchantApp.ownerName,
-        phone: merchantApp.phone,
-      } as any);
-      record(
-        '1d platform register (lojista como user)',
-        !!regProbe?.ok && !!regProbe?.token,
-        regProbe?.ok ? 'token ok' : String(regProbe?.message || regProbe?.code || 'fail')
-      );
-    } catch (e) {
-      record('1d platform register (lojista como user)', false, (e as Error).message);
     }
 
     // ——— 2) Cliente cria pedido ———

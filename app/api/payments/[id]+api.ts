@@ -11,6 +11,10 @@ import {
   isMerchantPlan,
   parsePlanApplicationId,
 } from '@/services/planSubscriptionServer';
+import { requirePaymentSession } from '@/services/paymentAuth';
+import { loadPlatformState } from '@/services/platformStore';
+import { userMayAccessOrder } from '@/services/orderAccess';
+import { checkKeyedRateLimit } from '@/server/security';
 
 /**
  * Expo Router passa os segmentos dinâmicos no 2º argumento (ex.: { id }),
@@ -40,8 +44,27 @@ function isSubscriptionMeta(meta: any, externalRef: string | null): boolean {
   );
 }
 
+function requestIp(request: Request): string {
+  return (
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    request.headers.get('x-real-ip')?.trim() ||
+    'unknown'
+  );
+}
+
 export async function GET(request: Request, routeParams: Record<string, string> = {}) {
   try {
+    const rl = checkKeyedRateLimit(`payment-get:${requestIp(request)}`, 90, 60_000);
+    if (!rl.ok) {
+      return Response.json(
+        { ok: false, code: 'RATE_LIMIT', message: 'Muitas consultas. Aguarde.' },
+        { status: 429, headers: { 'Retry-After': String(rl.retryAfter) } }
+      );
+    }
+
+    const gate = await requirePaymentSession(request);
+    if (!gate.ok) return gate.response;
+
     if (!isMercadoPagoConfigured()) {
       return Response.json(
         { ok: false, code: 'NO_TOKEN', message: 'MP_ACCESS_TOKEN não configurado.' },
@@ -52,6 +75,17 @@ export async function GET(request: Request, routeParams: Record<string, string> 
     const id = resolvePaymentId(request, routeParams);
     if (!id) {
       return Response.json({ ok: false, message: 'ID inválido.' }, { status: 400 });
+    }
+
+    const platform = await loadPlatformState();
+    const linked = (platform.orders || []).find(
+      (o) => o.paymentId === id || o.paymentId === String(id)
+    );
+    if (linked && !userMayAccessOrder(platform, gate.user, linked)) {
+      return Response.json(
+        { ok: false, code: 'AUTH', message: 'Sem permissão para este pagamento.' },
+        { status: 403 }
+      );
     }
 
     // Orders API (ORD…) ou tentativa em order quando o cliente polla id novo.

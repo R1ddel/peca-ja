@@ -47,6 +47,13 @@ import { dualWriteOrderSafe, dualWriteOrdersSafe } from '@/services/relOrdersSto
 import { dualWriteLedgerSafe } from '@/services/relLedgerStore';
 import { dualWriteTicketSafe } from '@/services/relHqStore';
 import { assertOrderPaidOnMercadoPago } from '@/services/mpOrderPaymentGate';
+import { supportPinMatches } from '@/services/supportPin';
+import {
+  userDrivesOrder,
+  userMayAccessOrder,
+  userMayCreateOrder,
+  userOwnsBusiness as userOwnsBusinessAccess,
+} from '@/services/orderAccess';
 
 function publicUser(u: PlatformUser): AuthPublicUser {
   const { passwordHash: _h, passwordSalt: _s, ...rest } = u;
@@ -68,9 +75,7 @@ function requireUser(state: PlatformState, token?: string): PlatformUser | null 
 }
 
 function supportPinOk(pin?: string): boolean {
-  const expected = process.env.SUPPORT_PIN?.trim();
-  if (!expected) return false;
-  return !!pin && pin === expected;
+  return supportPinMatches(pin);
 }
 
 function orderVisibleToUser(order: Order, user: PlatformUser): boolean {
@@ -79,11 +84,7 @@ function orderVisibleToUser(order: Order, user: PlatformUser): boolean {
 }
 
 function userOwnsBusiness(state: PlatformState, user: PlatformUser, businessId: string): boolean {
-  if (state.shops.some((s) => s.businessId === businessId && s.ownerUserId === user.id)) {
-    return true;
-  }
-  // HQ (CEO/staff) precisa lançar crédito/ajuste sem ser o dono cadastrado.
-  return isStaffRole(applyCeoBootstrap(user).platformRole);
+  return userOwnsBusinessAccess(state, user, businessId);
 }
 
 function ownedBusinessIds(state: PlatformState, user: PlatformUser): Set<string> {
@@ -97,13 +98,18 @@ function ownedBusinessIds(state: PlatformState, user: PlatformUser): Set<string>
 function sanitizeOrderForUser(
   order: Order,
   user: PlatformUser,
-  shops: Set<string>
+  shops: Set<string>,
+  state?: PlatformState
 ): Order {
   if (orderVisibleToUser(order, user)) return order;
-  if (shops.has(order.businessId)) {
+  if (shops.has(order.businessId) || [...shops].some((id) => id === order.businessId)) {
     // A loja precisa do código para conferir o que o motoboy mostrar. Não recebe o código do cliente.
     const { deliveryCode: _d, ...rest } = order;
     return rest;
+  }
+  if (state && userDrivesOrder(state, user, order)) {
+    const { deliveryCode: _delivery, ...forDriver } = order;
+    return forDriver;
   }
   const { pickupCode: _p, deliveryCode: _delivery, ...rest } = order as Order & {
     pickupCode?: string;
@@ -500,13 +506,13 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     if (!user) return { ok: false, code: 'AUTH', message: 'Sessão inválida ou expirada.' };
     const order = state.orders.find((o) => o.id === action.id);
     if (!order) return { ok: false, code: 'NOT_FOUND', message: 'Pedido não encontrado.' };
-    const allowed =
-      orderVisibleToUser(order, user) ||
-      userOwnsBusiness(state, user, order.businessId);
-    if (!allowed) {
+    if (!userMayAccessOrder(state, user, order)) {
       return { ok: false, code: 'AUTH', message: 'Sem permissão para este pedido.' };
     }
-    return { ok: true, order: sanitizeOrderForUser(order, user, ownedBusinessIds(state, user)) };
+    return {
+      ok: true,
+      order: sanitizeOrderForUser(order, user, ownedBusinessIds(state, user), state),
+    };
   }
 
   if (action.action === 'upsert_order') {
@@ -528,13 +534,17 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     let mirrored: Order | null = null;
     const out = await mutatePlatformState((state) => {
       const existing = state.orders.find((o) => o.id === order.id);
-      if (existing && !orderVisibleToUser(existing, user) && existing.userId !== user.id) {
-        // Permite atualização de status por quem já tem o pedido (comércio/entregador via mesmo token de conta)
-        if (existing.userId && existing.userId !== user.id && order.userId !== user.id) {
-          // Ainda permite merge se o caller é o mesmo userId do pedido
-        }
+      if (existing && !userMayAccessOrder(state, user, existing)) {
+        return {
+          state,
+          result: {
+            ok: false as const,
+            code: 'AUTH',
+            message: 'Sem permissão para alterar este pedido.',
+          },
+        };
       }
-      if (!existing && order.userId && order.userId !== user.id) {
+      if (!existing && !userMayCreateOrder(user, order)) {
         return {
           state,
           result: {
@@ -561,7 +571,17 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
       const stamp = new Date().toISOString();
       const safeOrder =
         existing && !orderVisibleToUser(existing, user)
-          ? { ...order, pickupCode: existing.pickupCode, deliveryCode: existing.deliveryCode }
+          ? {
+              ...order,
+              userId: existing.userId,
+              pickupCode: existing.pickupCode,
+              deliveryCode: existing.deliveryCode,
+              total: existing.total,
+              establishmentAmount: existing.establishmentAmount,
+              driverAmount: existing.driverAmount,
+              paymentConfirmed: existing.paymentConfirmed,
+              paymentId: existing.paymentId,
+            }
           : order;
       const orders =
         idx >= 0
@@ -570,7 +590,16 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
                 ? { ...mergeOrderFields(o, safeOrder), updatedAt: stamp }
                 : o
             )
-          : [...state.orders, { ...safeOrder, userId: user.id, updatedAt: safeOrder.updatedAt || stamp }];
+          : [
+              ...state.orders,
+              {
+                ...safeOrder,
+                userId: isStaffRole(applyCeoBootstrap(user).platformRole)
+                  ? safeOrder.userId || user.id
+                  : user.id,
+                updatedAt: safeOrder.updatedAt || stamp,
+              },
+            ];
       const saved = orders.find((o) => o.id === order.id)!;
       mirrored = saved;
       return {
@@ -603,34 +632,47 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
       // Local-first: merge com proteção — não deixa zerar total financeiro de pedido alheio
       const owned = ownedBusinessIds(state, user);
       const staff = isStaffRole(applyCeoBootstrap(user).platformRole);
-      const safeIncoming = (incoming as Order[]).map((inc) => {
+      const safeIncoming = (incoming as Order[]).flatMap((inc) => {
+        if (!inc?.id) return [];
         const prev = state.orders.find((o) => o.id === inc.id);
-        if (!prev) return inc;
-        if (prev.userId && prev.userId !== user.id && inc.userId !== user.id) {
-          return {
-            ...inc,
-            // Nunca deixa loja/entregador sobrescrever o dono do pedido.
-            userId: prev.userId,
-            total: prev.total,
-            establishmentAmount: prev.establishmentAmount,
-            driverAmount: prev.driverAmount,
-            pickupCode: prev.pickupCode,
-            deliveryCode: prev.deliveryCode,
-            customerPhone: prev.customerPhone,
-          };
+        if (!prev) {
+          if (!userMayCreateOrder(user, inc)) return [];
+          return [{ ...inc, userId: staff ? inc.userId || user.id : user.id }];
         }
-        return inc;
+        if (!userMayAccessOrder(state, user, prev)) return [];
+        if (prev.userId && prev.userId !== user.id) {
+          return [
+            {
+              ...inc,
+              // Nunca deixa loja/entregador sobrescrever dono, valores ou códigos.
+              userId: prev.userId,
+              total: prev.total,
+              establishmentAmount: prev.establishmentAmount,
+              driverAmount: prev.driverAmount,
+              pickupCode: prev.pickupCode,
+              deliveryCode: prev.deliveryCode,
+              customerPhone: prev.customerPhone,
+              paymentConfirmed: prev.paymentConfirmed,
+              paymentId: prev.paymentId,
+            },
+          ];
+        }
+        return [inc];
       });
       const orders = mergeOrdersPreferNewer(state.orders, safeIncoming);
       mirroredOrders = safeIncoming;
       const visible = orders.filter(
-        (o) => orderVisibleToUser(o, user) || owned.has(o.businessId) || staff
+        (o) =>
+          orderVisibleToUser(o, user) ||
+          owned.has(o.businessId) ||
+          staff ||
+          userDrivesOrder(state, user, o)
       );
       return {
         state: { ...state, orders },
         result: {
           ok: true as const,
-          orders: visible.map((o) => sanitizeOrderForUser(o, user, owned)),
+          orders: visible.map((o) => sanitizeOrderForUser(o, user, owned, state)),
           revision: state.revision + 1,
         },
       };

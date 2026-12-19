@@ -3,6 +3,7 @@
  */
 import { Platform } from 'react-native';
 import { getApiBaseUrl } from '@/services/apiBase';
+import { getPlatformToken } from '@/services/platformSession';
 
 export type MediaUploadKind = 'logo' | 'cover' | 'menu' | 'image';
 
@@ -98,10 +99,19 @@ export async function uploadShopImage(
       mimeType = decoded.mimeType;
     }
 
+    const token = await getPlatformToken();
+    if (!token) {
+      return { ok: false, error: 'Faça login de novo para enviar a foto.' };
+    }
+
     const base = getApiBaseUrl().replace(/\/$/, '');
     const res = await fetch(`${base}/api/media/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
       body: JSON.stringify({
         dataBase64: base64,
         mimeType,

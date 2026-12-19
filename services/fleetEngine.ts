@@ -20,6 +20,7 @@ import {
   withFleetLock,
 } from '@/services/fleetStore';
 import { newSessionToken, tokensMatch } from '@/services/platformCrypto';
+import { supportPinMatches } from '@/services/supportPin';
 
 const ONLINE_TTL_MS = 90_000;
 
@@ -505,8 +506,7 @@ export async function fleetAdmin(input: {
   reportId?: string;
   status?: ConductReport['status'];
 }): Promise<{ ok: true; state: FleetState } | { ok: false; error: string }> {
-  const expected = process.env.SUPPORT_PIN?.trim();
-  const pinOk = !!(expected && input.pin && input.pin === expected);
+  const pinOk = supportPinMatches(input.pin);
 
   let staffOk = false;
   if (!pinOk && input.token) {

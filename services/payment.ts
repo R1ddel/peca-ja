@@ -19,6 +19,7 @@ import {
 import { PIX_RECEIVER } from '@/constants/pixReceiver';
 import { resolvePixChargeAmount } from '@/constants/pixTest';
 import { fetchPaymentsJson, paymentApiBases } from '@/services/paymentsFetch';
+import { getPlatformToken } from '@/services/platformSession';
 
 /** Status possíveis de uma cobrança Pix. */
 export type PixChargeStatus =
@@ -623,9 +624,13 @@ async function getLivePixChargeStatus(chargeId: string): Promise<PixCharge | nul
   try {
     for (const base of paymentApiBases()) {
       try {
+        const platformToken = await getPlatformToken();
         const res = await fetch(`${base}/api/payments/${encodeURIComponent(chargeId)}`, {
           method: 'GET',
-          headers: { Accept: 'application/json' },
+          headers: {
+            Accept: 'application/json',
+            ...(platformToken ? { Authorization: `Bearer ${platformToken}` } : {}),
+          },
         });
 
         if (res.status === 503 || res.status === 404) continue;

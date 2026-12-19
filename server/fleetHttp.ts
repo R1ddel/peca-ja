@@ -19,6 +19,13 @@ import {
 import { fleetPersistenceMode, loadFleetState } from '@/services/fleetStore';
 import { loadPlatformState } from '@/services/platformStore';
 import type { FleetDriverPresence } from '@/services/fleetTypes';
+import type { PlatformState, PlatformUser } from '@/services/platformTypes';
+import {
+  driverFleetIdsForUser,
+  isPlatformStaff,
+  userMayAccessOrder,
+  userMayCreateOrder,
+} from '@/services/orderAccess';
 
 type Body = {
   action?: string;
@@ -57,6 +64,63 @@ function sanitizeStateOrders(orders: Order[], fleetId?: string) {
   return orders
     .filter((o) => !String(o.id || '').startsWith('proj2y_'))
     .map((o) => sanitizeOrderForFleet(o, fleetId));
+}
+
+function orderOpenForDrivers(order: Order): boolean {
+  return order.status !== 'entregue' && order.status !== 'cancelado';
+}
+
+function ordersVisibleOnFleetSync(
+  orders: Order[],
+  opts: {
+    secret: boolean;
+    driverFleetId?: string;
+    user?: PlatformUser | null;
+    state?: PlatformState | null;
+  }
+): Order[] {
+  const clean = orders.filter((o) => !String(o.id || '').startsWith('proj2y_'));
+  if (opts.secret) return clean.map((o) => sanitizeOrderForFleet(o, opts.driverFleetId));
+  if (opts.driverFleetId) {
+    return clean
+      .filter((o) => {
+        if (o.driverId === opts.driverFleetId || o.offeredToDriverId === opts.driverFleetId) {
+          return true;
+        }
+        return orderOpenForDrivers(o) && !o.driverId;
+      })
+      .map((o) => sanitizeOrderForFleet(o, opts.driverFleetId));
+  }
+  const user = opts.user;
+  const state = opts.state;
+  if (!user || !state) return [];
+  if (isPlatformStaff(user)) {
+    return clean.map((o) => sanitizeOrderForFleet(o));
+  }
+  const fleetIds = driverFleetIdsForUser(state, user);
+  return clean.flatMap((o) => {
+    if (userMayAccessOrder(state, user, o)) {
+      const viewer = fleetIds.find((id) => o.driverId === id || o.offeredToDriverId === id);
+      const sanitized = sanitizeOrderForFleet(o, viewer);
+      if (o.userId === user.id && !viewer && !userMayAccessOrderAsShop(state, user, o)) {
+        const { pickupCode: _p, ...rest } = sanitized;
+        return [rest];
+      }
+      return [sanitized];
+    }
+    if (
+      fleetIds.length &&
+      orderOpenForDrivers(o) &&
+      !o.driverId
+    ) {
+      return [sanitizeOrderForFleet(o)];
+    }
+    return [];
+  });
+}
+
+function userMayAccessOrderAsShop(state: PlatformState, user: PlatformUser, order: Order): boolean {
+  return userMayAccessOrder(state, user, order) && order.userId !== user.id;
 }
 
 function selfDriverMap(
@@ -123,21 +187,30 @@ export async function handleFleetPost(request: Request) {
         authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
 
       let authorized = false;
+      let secretAuth = false;
+      let driverAuth = false;
+      let sessionUser: PlatformUser | null = null;
+      let platformState: PlatformState | null = null;
       if (syncSecret && (platformToken === syncSecret || bearer === syncSecret)) {
         authorized = true;
+        secretAuth = true;
       }
       if (!authorized && driverToken && fleetIdHint) {
         const fleetState = await loadFleetState();
         if (verifyDriverToken(fleetState, fleetIdHint, driverToken)) {
           authorized = true;
+          driverAuth = true;
         }
       }
-      if (!authorized && (platformToken || bearer)) {
+      if (platformToken || bearer) {
         const tok = platformToken || bearer;
-        const state = await loadPlatformState();
-        const session = state.sessions.find((s) => s.token === tok);
-        if (session && new Date(session.expiresAt).getTime() >= Date.now()) {
-          authorized = true;
+        if (!(syncSecret && tok === syncSecret)) {
+          platformState = await loadPlatformState();
+          const session = platformState.sessions.find((s) => s.token === tok);
+          if (session && new Date(session.expiresAt).getTime() >= Date.now()) {
+            sessionUser = platformState.users.find((u) => u.id === session.userId) || null;
+            if (sessionUser) authorized = true;
+          }
         }
       }
       if (!authorized) {
@@ -152,20 +225,49 @@ export async function handleFleetPost(request: Request) {
         );
       }
 
+      const incoming = Array.isArray(body.orders) ? body.orders : [];
+      const fleetBefore = await loadFleetState();
+      if (!platformState) platformState = await loadPlatformState();
+      const allowedIncoming = secretAuth
+        ? incoming
+        : incoming.filter((order) => {
+            if (!order?.id) return false;
+            const prev =
+              fleetBefore.orders.find((o) => o.id === order.id) ||
+              platformState!.orders.find((o) => o.id === order.id);
+            if (driverAuth && fleetIdHint) {
+              const mine =
+                order.driverId === fleetIdHint ||
+                order.offeredToDriverId === fleetIdHint ||
+                prev?.driverId === fleetIdHint ||
+                prev?.offeredToDriverId === fleetIdHint;
+              if (mine) return true;
+            }
+            if (!sessionUser || !platformState) return false;
+            if (prev) return userMayAccessOrder(platformState, sessionUser, prev);
+            return userMayCreateOrder(sessionUser, order);
+          });
+
       const state = await fleetSync({
-        orders: Array.isArray(body.orders) ? body.orders : [],
+        orders: allowedIncoming,
         runDispatch: body.runDispatch !== false,
       });
       // Roster completo só no HQ (action=admin). Sync devolve no máximo o próprio motorista.
       const driversOut = fleetIdHint
         ? selfDriverMap(state.drivers, fleetIdHint)
         : {};
+      const viewerFleetId = driverAuth ? fleetIdHint : undefined;
       return json({
         ok: true,
         action: 'sync',
         revision: state.revision,
         updatedAt: state.updatedAt,
-        orders: sanitizeStateOrders(state.orders, fleetIdHint),
+        orders: ordersVisibleOnFleetSync(state.orders, {
+          secret: secretAuth,
+          driverFleetId: viewerFleetId,
+          user: sessionUser,
+          state: platformState,
+        }),
         drivers: driversOut,
         persistence: fleetPersistenceMode(),
       });

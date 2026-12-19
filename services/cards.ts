@@ -432,9 +432,14 @@ export async function waitCardPaymentApproved(
   while (Date.now() - started < timeoutMs) {
     try {
       const base = getApiBaseUrl();
+      const { getPlatformToken } = await import('@/services/platformSession');
+      const platformToken = await getPlatformToken();
       const res = await fetch(`${base}/api/payments/${encodeURIComponent(paymentId)}`, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          ...(platformToken ? { Authorization: `Bearer ${platformToken}` } : {}),
+        },
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok && data?.charge) {

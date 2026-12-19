@@ -2,6 +2,7 @@
  * Handlers HTTP do Command Center (ações admin_*).
  */
 import { newId } from '@/services/platformCrypto';
+import { supportPinMatches } from '@/services/supportPin';
 import { mutatePlatformState, loadPlatformState, platformPersistenceMode } from '@/services/platformStore';
 import { fleetPersistenceMode } from '@/services/fleetStore';
 import type {
@@ -339,9 +340,8 @@ export async function handleAdminPlatformAction(
     const state0 = await loadPlatformState();
     const user = requireUser(state0, action.token);
     if (!user) return { ok: false, code: 'AUTH', message: 'Faça login na plataforma antes.' };
-    const expected = process.env.SUPPORT_PIN?.trim();
     const pin = String(action.supportPin || '').trim();
-    if (!expected || !pin || pin !== expected) {
+    if (!supportPinMatches(pin)) {
       return { ok: false, code: 'AUTH', message: 'PIN de suporte inválido.' };
     }
     return mutatePlatformState((state) => {

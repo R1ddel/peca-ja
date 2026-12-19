@@ -1,4 +1,6 @@
 import { mutatePlatformState } from '@/services/platformStore';
+import { supportPinMatches } from '@/services/supportPin';
+import { checkKeyedRateLimit } from '@/server/security';
 
 type Body = {
   pin?: string;
@@ -6,10 +8,12 @@ type Body = {
   offerToFleetId?: string;
 };
 
-function supportPinOk(pin?: string): boolean {
-  const expected = process.env.SUPPORT_PIN?.trim();
-  if (!expected) return false;
-  return !!pin && pin === expected;
+function requestIp(request: Request): string {
+  return (
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    request.headers.get('x-real-ip')?.trim() ||
+    'unknown'
+  );
 }
 
 /**
@@ -19,7 +23,14 @@ function supportPinOk(pin?: string): boolean {
 export async function POST(request: Request) {
   try {
     const body = (await request.json().catch(() => ({}))) as Body;
-    if (!supportPinOk(body.pin)) {
+    const rl = checkKeyedRateLimit(`support-pin:${requestIp(request)}`, 5, 60_000);
+    if (!rl.ok) {
+      return Response.json(
+        { ok: false, code: 'RATE_LIMIT', message: 'Muitas tentativas. Aguarde.' },
+        { status: 429, headers: { 'Retry-After': String(rl.retryAfter) } }
+      );
+    }
+    if (!supportPinMatches(body.pin)) {
       return Response.json(
         { ok: false, code: 'AUTH', message: 'PIN de suporte inválido.' },
         { status: 401 }

@@ -3,6 +3,7 @@
  */
 import { handlePlatformAction } from '@/services/platformEngine';
 import type { PlatformAction } from '@/services/platformTypes';
+import { checkKeyedRateLimit } from '@/server/security';
 
 export async function handlePlatformRequest(request: Request): Promise<Response> {
   try {
@@ -24,6 +25,27 @@ export async function handlePlatformRequest(request: Request): Promise<Response>
         { ok: false, code: 'VALIDATION', message: 'Body JSON com "action" é obrigatório.' },
         { status: 400 }
       );
+    }
+
+    const pinActions = new Set([
+      'support_order_ready',
+      'support_approve_driver',
+      'ticket_update',
+      'admin_claim_ceo',
+    ]);
+    const pinOnList = body.action === 'ticket_list' && !!(body as { pin?: string }).pin;
+    if (pinActions.has(body.action) || pinOnList) {
+      const ip =
+        request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+        request.headers.get('x-real-ip')?.trim() ||
+        'unknown';
+      const rl = checkKeyedRateLimit(`support-pin:${ip}`, 5, 60_000);
+      if (!rl.ok) {
+        return Response.json(
+          { ok: false, code: 'RATE_LIMIT', message: 'Muitas tentativas. Aguarde.' },
+          { status: 429, headers: { 'Retry-After': String(rl.retryAfter) } }
+        );
+      }
     }
 
     const result = await handlePlatformAction(body);
