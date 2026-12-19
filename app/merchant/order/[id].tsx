@@ -25,6 +25,7 @@ import { getLineTotal } from '@/utils/cartLine';
 import { merchantOrderLabel } from '@/utils/merchantOrderNumber';
 import { formatOrderTime, formatWaitLabel } from '@/utils/datetime';
 import { isMockFleetDriverId } from '@/utils/driverOps';
+import { orderDisplayStatusLabel } from '@/utils/orderArrival';
 import { isStoreOwnDelivery } from '@/utils/customerLiveMap';
 import {
   copyKitchenTicket,
@@ -201,10 +202,7 @@ export default function MerchantOrderDetailScreen() {
     );
   }
 
-  const statusLabel =
-    order.status === 'preparando' && order.kitchenReadyAt
-      ? 'Pronto para retirada'
-      : cfg.label;
+  const statusLabel = orderDisplayStatusLabel(order);
 
   return (
     <MobileShell style={styles.screen}>
@@ -459,10 +457,10 @@ export default function MerchantOrderDetailScreen() {
               chatLabel="Chat"
             />
 
-            {!!order.driverName && (
+            {!!order.driverId && !isMockFleetDriverId(order.driverId) && (
               <OrderPersonCard
                 role="driver"
-                name={order.driverName}
+                name={order.driverName?.trim() || 'Motoboy'}
                 bio={order.driverBio}
                 photoUrl={order.driverPhotoUrl}
                 phone={order.driverPhone}

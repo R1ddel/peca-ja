@@ -1,8 +1,10 @@
 import {
   buildSplit,
+  createPixOrder,
   isMercadoPagoConfigured,
   mapMpStatusToPix,
   mpFetch,
+  useOrdersApi,
 } from '@/services/mercadopagoServer';
 import { resolvePixChargeAmount } from '@/constants/pixTest';
 import {
@@ -31,6 +33,8 @@ type Body = {
   businessDeliveryFee?: number | null;
   deliveryFeeOverride?: number;
   discount?: number;
+  merchantDiscount?: number;
+  platformDiscount?: number;
   merchantAbsorbsDelivery?: number;
   itemUnits?: number;
   merchantRecipientId?: string;
@@ -73,6 +77,8 @@ export async function POST(request: Request) {
     const split = buildSplit(subtotal, body.businessDeliveryFee, {
       deliveryFeeOverride: body.deliveryFeeOverride,
       discount: body.discount,
+      merchantDiscount: body.merchantDiscount,
+      platformDiscount: body.platformDiscount,
       merchantAbsorbsDelivery: body.merchantAbsorbsDelivery,
       itemUnits: body.itemUnits,
       purpose: isSubscription ? 'subscription' : 'order',
@@ -122,51 +128,112 @@ export async function POST(request: Request) {
         );
       }
 
-      const payment = await mpFetch('/v1/payments', {
-        method: 'POST',
-        headers: {
-          'X-Idempotency-Key': `plan-pix-${applicationId}-${body.orderDraftId}-${Math.round(
-            chargeAmount * 100
-          )}`,
-        },
-        body: JSON.stringify({
-          transaction_amount: Number(chargeAmount.toFixed(2)),
-          description: `Peça Já · Assinatura ${body.businessName}`.slice(0, 230),
-          payment_method_id: 'pix',
-          payer: {
-            email,
-            first_name: firstName,
-          },
-          external_reference: body.orderDraftId,
-          metadata: {
-            order_draft_id: body.orderDraftId,
-            business_id: body.businessId,
-            business_name: body.businessName,
-            application_id: applicationId,
-            plan: body.plan,
-            charged_amount: chargeAmount,
-            purpose: 'subscription',
-            source: 'peca-ja',
-            settlement_mode: 'platform_direct',
-          },
-        }),
-      });
+      const planMeta = {
+        order_draft_id: body.orderDraftId,
+        business_id: body.businessId,
+        business_name: body.businessName,
+        application_id: applicationId,
+        plan: body.plan,
+        charged_amount: chargeAmount,
+        purpose: 'subscription',
+        source: 'peca-ja',
+        settlement_mode: 'platform_direct',
+      };
+      const idempotencyKey = `plan-pix-${applicationId}-${body.orderDraftId}-${Math.round(
+        chargeAmount * 100
+      )}`;
 
-      const tx = payment?.point_of_interaction?.transaction_data ?? {};
-      const copyPaste = String(tx.qr_code || '');
-      if (!copyPaste) {
+      let mpId = '';
+      let status: ReturnType<typeof mapMpStatusToPix> = 'awaiting_payment';
+      let copyPaste = '';
+      let qrCodeUrl = '';
+      let expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+      let createdAt = new Date().toISOString();
+      let paidAt: string | undefined;
+      let api: 'orders' | 'payments' = 'payments';
+
+      let usedOrders = false;
+      if (useOrdersApi()) {
+        try {
+          const charge = await createPixOrder({
+            amount: chargeAmount,
+            description: `Peça Já · Assinatura ${body.businessName}`.slice(0, 230),
+            externalReference: body.orderDraftId,
+            payerEmail: email,
+            payerFirstName: firstName,
+            idempotencyKey,
+            metadata: planMeta,
+          });
+          mpId = charge.id;
+          status = charge.status;
+          copyPaste = charge.copyPaste;
+          qrCodeUrl = charge.qrCodeBase64
+            ? `data:image/png;base64,${charge.qrCodeBase64}`
+            : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(copyPaste)}`;
+          expiresAt = charge.expiresAt;
+          createdAt = charge.createdAt;
+          paidAt = charge.paidAt;
+          api = 'orders';
+          usedOrders = true;
+        } catch (ordersErr: any) {
+          console.error(
+            '[payments/pix] Orders assinatura falhou → Payments',
+            ordersErr?.message || ordersErr,
+            ordersErr?.body
+          );
+        }
+      }
+      if (!usedOrders) {
+        const payment = await mpFetch('/v1/payments', {
+          method: 'POST',
+          headers: { 'X-Idempotency-Key': idempotencyKey },
+          body: JSON.stringify({
+            transaction_amount: Number(chargeAmount.toFixed(2)),
+            description: `Peça Já · Assinatura ${body.businessName}`.slice(0, 230),
+            payment_method_id: 'pix',
+            payer: { email, first_name: firstName },
+            external_reference: body.orderDraftId,
+            metadata: planMeta,
+          }),
+        });
+        const tx = payment?.point_of_interaction?.transaction_data ?? {};
+        copyPaste = String(tx.qr_code || '');
+        if (!copyPaste) {
+          return Response.json(
+            {
+              ok: false,
+              code: 'GATEWAY',
+              message: 'Mercado Pago não retornou o QR Code Pix.',
+            },
+            { status: 502 }
+          );
+        }
+        mpId = String(payment.id);
+        status = mapMpStatusToPix(payment.status);
+        qrCodeUrl = tx.qr_code_base64
+          ? `data:image/png;base64,${tx.qr_code_base64}`
+          : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(copyPaste)}`;
+        expiresAt =
+          payment?.date_of_expiration ||
+          new Date(Date.now() + 15 * 60 * 1000).toISOString();
+        createdAt = payment.date_created || new Date().toISOString();
+        paidAt =
+          payment.status === 'approved'
+            ? payment.date_approved || new Date().toISOString()
+            : undefined;
+      }
+
+      if (!mpId || !copyPaste) {
         return Response.json(
           {
             ok: false,
             code: 'GATEWAY',
-            message: 'Mercado Pago não retornou o QR Code Pix.',
+            message: 'Mercado Pago não retornou o QR Code Pix da assinatura.',
           },
           { status: 502 }
         );
       }
 
-      const mpId = String(payment.id);
-      const status = mapMpStatusToPix(payment.status);
       try {
         await registerPlanPayment({
           mpPaymentId: mpId,
@@ -178,18 +245,11 @@ export async function POST(request: Request) {
           ownerUserId: gate.user?.id,
           businessName: body.businessName,
           status: status === 'paid' ? 'paid' : 'pending',
-          paidAt:
-            status === 'paid'
-              ? payment.date_approved || new Date().toISOString()
-              : undefined,
+          paidAt,
         });
       } catch (regErr: any) {
         console.error('[payments/pix] registerPlanPayment', regErr?.message || regErr);
       }
-
-      const expiresAt =
-        payment?.date_of_expiration ||
-        new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
       return Response.json({
         ok: true,
@@ -197,9 +257,7 @@ export async function POST(request: Request) {
           id: mpId,
           status,
           copyPaste,
-          qrCodeUrl: tx.qr_code_base64
-            ? `data:image/png;base64,${tx.qr_code_base64}`
-            : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(copyPaste)}`,
+          qrCodeUrl,
           amount: chargeAmount,
           split: { ...split, customerTotal: chargeAmount },
           settlement: {
@@ -209,11 +267,8 @@ export async function POST(request: Request) {
             applicationFee: 0,
           },
           expiresAt,
-          createdAt: payment.date_created || new Date().toISOString(),
-          paidAt:
-            payment.status === 'approved'
-              ? payment.date_approved || new Date().toISOString()
-              : undefined,
+          createdAt,
+          paidAt,
           orderDraftId: body.orderDraftId,
           businessId: body.businessId,
           businessName: body.businessName,
@@ -221,6 +276,7 @@ export async function POST(request: Request) {
           plan: body.plan,
           provider: 'mercadopago' as const,
           mpPaymentId: mpId,
+          mpApi: api,
           purpose: 'subscription' as const,
         },
       });
@@ -251,11 +307,80 @@ export async function POST(request: Request) {
         ? recipients.merchantSellerAccessToken
         : undefined;
 
+    const orderMeta = {
+      order_draft_id: body.orderDraftId,
+      business_id: body.businessId,
+      business_name: body.businessName,
+      platform_fee: split.platformFee,
+      merchant_amount: split.merchantAmount,
+      driver_amount: split.driverAmount,
+      real_total: split.customerTotal,
+      charged_amount: chargeAmount,
+      purpose: 'order',
+      source: 'peca-ja',
+      settlement_mode: settlement.mode,
+      settlement_application_fee: settlement.applicationFee,
+      cash_fee_debt_recovery: settlement.cashFeeDebtRecovery ?? 0,
+      merchant_paid_via_mp: settlement.merchantPaidViaMp,
+      driver_via_ledger: settlement.driverViaLedger,
+    };
+    const idempotencyKey = `pix-${body.orderDraftId}-${Math.round(chargeAmount * 100)}`;
+
+    // Orders API ainda sem application_fee documentado → split 1:1 fica no Payments.
+    const preferOrders =
+      useOrdersApi() && settlement.mode !== 'marketplace_split' && !sellerToken;
+
+    if (preferOrders) {
+      try {
+        const created = await createPixOrder({
+          amount: chargeAmount,
+          description: `Peça Já · ${body.businessName}`.slice(0, 230),
+          externalReference: body.orderDraftId,
+          payerEmail: email,
+          payerFirstName: firstName,
+          idempotencyKey,
+          metadata: orderMeta,
+        });
+        return Response.json({
+          ok: true,
+          charge: {
+            id: created.id,
+            status: created.status,
+            copyPaste: created.copyPaste,
+            qrCodeUrl: created.qrCodeBase64
+              ? `data:image/png;base64,${created.qrCodeBase64}`
+              : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(created.copyPaste)}`,
+            amount: chargeAmount,
+            // Split real (inclui frete GPS); amount pode diferir só em modo teste.
+            split,
+            settlement: settlementPublic,
+            expiresAt: created.expiresAt,
+            createdAt: created.createdAt,
+            paidAt: created.paidAt,
+            orderDraftId: body.orderDraftId,
+            businessId: body.businessId,
+            businessName: body.businessName,
+            provider: 'mercadopago' as const,
+            mpPaymentId: created.id,
+            mpTransactionPaymentId: created.transactionPaymentId,
+            mpApi: 'orders' as const,
+          },
+        });
+      } catch (ordersErr: any) {
+        console.error(
+          '[payments/pix] Orders falhou, tentando /v1/payments',
+          ordersErr?.message || ordersErr,
+          ordersErr?.body
+        );
+        // Continua no Payments abaixo — cliente não pode ficar sem QR.
+      }
+    }
+
     const payment = await mpFetch('/v1/payments', {
       method: 'POST',
       accessToken: sellerToken,
       headers: {
-        'X-Idempotency-Key': `pix-${body.orderDraftId}-${Math.round(chargeAmount * 100)}`,
+        'X-Idempotency-Key': idempotencyKey,
       },
       body: JSON.stringify({
         transaction_amount: Number(chargeAmount.toFixed(2)),
@@ -267,23 +392,7 @@ export async function POST(request: Request) {
         },
         external_reference: body.orderDraftId,
         ...mpExtra,
-        metadata: {
-          order_draft_id: body.orderDraftId,
-          business_id: body.businessId,
-          business_name: body.businessName,
-          platform_fee: split.platformFee,
-          merchant_amount: split.merchantAmount,
-          driver_amount: split.driverAmount,
-          real_total: split.customerTotal,
-          charged_amount: chargeAmount,
-          purpose: 'order',
-          source: 'peca-ja',
-          settlement_mode: settlement.mode,
-          settlement_application_fee: settlement.applicationFee,
-          cash_fee_debt_recovery: settlement.cashFeeDebtRecovery ?? 0,
-          merchant_paid_via_mp: settlement.merchantPaidViaMp,
-          driver_via_ledger: settlement.driverViaLedger,
-        },
+        metadata: orderMeta,
       }),
     });
 
@@ -312,7 +421,8 @@ export async function POST(request: Request) {
         ? `data:image/png;base64,${tx.qr_code_base64}`
         : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(copyPaste)}`,
       amount: chargeAmount,
-      split: { ...split, customerTotal: chargeAmount },
+      // Split real (inclui frete GPS); amount pode diferir só em modo teste.
+      split,
       settlement: settlementPublic,
       expiresAt,
       createdAt: payment.date_created || new Date().toISOString(),
@@ -325,6 +435,7 @@ export async function POST(request: Request) {
       businessName: body.businessName,
       provider: 'mercadopago' as const,
       mpPaymentId: String(payment.id),
+      mpApi: 'payments' as const,
     };
 
     return Response.json({ ok: true, charge });

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -24,11 +24,20 @@ import { useDeliveryTarget } from '@/hooks/useDeliveryTarget';
 import { deliveryTargetLabel, deliveryTargetShort } from '@/utils/deliveryTarget';
 import {
   buildDeliveryLeg,
+  driverRoutePhase,
   formatDistanceKm,
   resolveBestRouteLeg,
-  routeKey,
+  smoothRouteForDisplay,
+  splitRouteProgress,
   type RouteLeg,
 } from '@/utils/driverRoute';
+import { useOffRouteRecalc } from '@/hooks/useOffRouteRecalc';
+import {
+  alertDriverOffRoute,
+  alertDriverRouteRecalc,
+} from '@/services/rolePushAlerts';
+import { ActivateGpsButton } from '@/components/ActivateGpsButton';
+import { requestLocationAccess } from '@/utils/requestLocationAccess';
 
 type Props = {
   order: Order;
@@ -63,47 +72,95 @@ export function DriverRouteMap({
   const [driverPos, setDriverPos] = useState<LatLng | null>(null);
   const [gpsReady, setGpsReady] = useState(false);
   const [gpsDenied, setGpsDenied] = useState(false);
+  const [gpsBusy, setGpsBusy] = useState(false);
+  const [gpsAttempt, setGpsAttempt] = useState(0);
+  const [gpsMessage, setGpsMessage] = useState<string | null>(null);
   const [leg, setLeg] = useState<RouteLeg | null>(null);
   const [routing, setRouting] = useState(false);
+  const [routeVersion, setRouteVersion] = useState(0);
 
   const shop = useMemo(() => orderShop(order), [order]);
   const customerTarget = useDeliveryTarget(order);
   const customer = customerTarget.point ?? resolveDeliveryCoords(order.address || '');
 
-  const phase: 'to_shop' | 'to_customer' = order.pickupVerifiedAt
-    ? 'to_customer'
-    : order.status === 'saiu_entrega'
-      ? 'to_customer'
-      : 'to_shop';
+  const phase = driverRoutePhase(order);
 
   const destination = phase === 'to_shop' ? shop : customer;
-
+  /** Com GPS: Você → destino da fase. Sem GPS + to_shop: sem polyline falsa loja→cliente. */
   const origin: LatLng = driverPos ?? shop;
-  const target: LatLng = driverPos ? destination : customer;
-  const routeLabel = !driverPos
-    ? 'Loja → Cliente'
-    : phase === 'to_shop'
-      ? 'Você → Loja'
-      : 'Você → Cliente';
+  const target: LatLng = destination;
+  const drawRoute =
+    phase !== 'done' && (!!driverPos || phase === 'to_customer');
+  const routeLabel =
+    phase === 'done'
+      ? 'Entrega concluída'
+      : driverPos
+        ? phase === 'to_shop'
+          ? 'Você → Loja'
+          : 'Você → Cliente'
+        : phase === 'to_shop'
+          ? 'Loja (aguarde GPS)'
+          : 'Loja → Cliente';
+  const destKey = `${target.latitude.toFixed(5)},${target.longitude.toFixed(5)}`;
+  const bumpRoute = useCallback(() => setRouteVersion((v) => v + 1), []);
 
   const region = useMemo(
     () =>
       regionFitting(
-        [shop, customer, ...(driverPos ? [driverPos] : [])],
+        [
+          shop,
+          ...(phase === 'to_customer' || !driverPos ? [customer] : []),
+          ...(driverPos ? [driverPos] : []),
+          destination,
+        ],
         1.45
       ),
-    [shop, customer, driverPos]
+    [shop, customer, driverPos, destination, phase]
   );
 
-  const displayLeg =
-    leg ?? buildDeliveryLeg(origin, target, routeLabel);
+  const displayLeg = drawRoute
+    ? leg ?? buildDeliveryLeg(origin, target, routeLabel)
+    : buildDeliveryLeg(destination, destination, routeLabel);
 
-  // Melhor rota por ruas (com debounce / key estável)
+  const fullRoute = useMemo(() => {
+    const coords = leg?.coordinates;
+    if (coords && coords.length >= 2) return smoothRouteForDisplay(coords, 56);
+    if (!drawRoute) return [];
+    return smoothRouteForDisplay(
+      buildDeliveryLeg(origin, target, routeLabel).coordinates,
+      56
+    );
+  }, [
+    leg,
+    drawRoute,
+    origin.latitude,
+    origin.longitude,
+    target.latitude,
+    target.longitude,
+    routeLabel,
+  ]);
+
+  const { past: routePast, remaining: routeCoords } = useMemo(
+    () => splitRouteProgress(fullRoute, driverPos),
+    [fullRoute, driverPos]
+  );
+
+  useEffect(() => {
+    setLeg(null);
+  }, [phase, order.id]);
+
+  // Melhor rota por ruas — só em fase/destino/GPS ou desvio (routeVersion)
   useEffect(() => {
     let cancelled = false;
-    const key = routeKey(origin, target);
     const timer = setTimeout(() => {
       void (async () => {
+        if (phase === 'done' || !drawRoute) {
+          if (!cancelled) {
+            setLeg(null);
+            setRouting(false);
+          }
+          return;
+        }
         if (!cancelled) setRouting(true);
         const next = await resolveBestRouteLeg(origin, target, routeLabel);
         if (cancelled) return;
@@ -121,9 +178,26 @@ export function DriverRouteMap({
       cancelled = true;
       clearTimeout(timer);
     };
-    // key cobre origem/destino arredondados
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [order.id, phase, routeKey(origin, target), routeLabel]);
+  }, [order.id, phase, drawRoute, destKey, routeLabel, routeVersion]);
+
+  useOffRouteRecalc({
+    enabled:
+      phase !== 'done' &&
+      !!driverPos &&
+      drawRoute &&
+      !!leg &&
+      leg.coordinates.length >= 2,
+    driverPos,
+    routeCoords: leg?.coordinates ?? [],
+    onRecalc: bumpRoute,
+    onOffRoute: () => {
+      void alertDriverOffRoute({ orderId: order.id });
+    },
+    onRecalcStart: () => {
+      void alertDriverRouteRecalc({ orderId: order.id });
+    },
+  });
 
   useEffect(() => {
     if (!gpsReady || leg) return;
@@ -146,20 +220,19 @@ export function DriverRouteMap({
         return;
       }
       try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
+        const access = await requestLocationAccess();
         if (cancelled) return;
-        if (status !== 'granted') {
+        if (!access.ok || !access.coords) {
           setGpsDenied(true);
+          setGpsMessage(access.message);
           setGpsReady(true);
           return;
         }
-        const current = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        });
-        if (cancelled) return;
+        setGpsDenied(false);
+        setGpsMessage(null);
         setDriverPos({
-          latitude: current.coords.latitude,
-          longitude: current.coords.longitude,
+          latitude: access.coords.latitude,
+          longitude: access.coords.longitude,
         });
         setGpsReady(true);
 
@@ -180,6 +253,7 @@ export function DriverRouteMap({
       } catch {
         if (!cancelled) {
           setGpsDenied(true);
+          setGpsMessage('Não deu para ler o GPS. Toque em Ativar GPS.');
           setGpsReady(true);
         }
       }
@@ -189,7 +263,7 @@ export function DriverRouteMap({
       cancelled = true;
       sub?.remove();
     };
-  }, [trackDriver]);
+  }, [trackDriver, gpsAttempt]);
 
   async function openNav() {
     router.push({
@@ -221,9 +295,11 @@ export function DriverRouteMap({
         />
         <Text style={[styles.headerTitle, featured && styles.headerTitleFeatured]}>
           {featured
-            ? phase === 'to_shop'
-              ? 'Rota atual · indo à loja'
-              : 'Rota atual · indo ao cliente'
+            ? phase === 'done'
+              ? 'Rota · entrega concluída'
+              : phase === 'to_shop'
+                ? 'Rota atual · indo à loja'
+                : 'Rota atual · indo ao cliente'
             : compact
               ? 'GPS · corrida ativa'
               : 'Rota da entrega'}
@@ -231,14 +307,18 @@ export function DriverRouteMap({
         <Text
           style={[
             styles.badge,
-            displayLeg.source === 'osrm' && styles.badgeBest,
+            drawRoute && displayLeg.source === 'osrm' && styles.badgeBest,
           ]}
         >
-          {routing
-            ? 'Calculando…'
-            : displayLeg.source === 'osrm'
-              ? 'Melhor rota'
-              : displayLeg.label}
+          {phase === 'done'
+            ? 'Concluída'
+            : routing
+              ? 'Calculando…'
+              : !drawRoute
+                ? 'Ative o GPS'
+                : displayLeg.source === 'osrm'
+                  ? 'Melhor rota'
+                  : displayLeg.label}
         </Text>
       </View>
 
@@ -269,22 +349,44 @@ export function DriverRouteMap({
             zoomEnabled={false}
             pointerEvents="none"
           >
-            <Polyline
-              coordinates={displayLeg.coordinates}
-              strokeColor="#7C3AED"
-              strokeWidth={featured ? 6 : compact ? 4 : 5}
-              lineCap="round"
-              lineJoin="round"
-            />
+            {routePast.length > 1 ? (
+              <Polyline
+                coordinates={routePast}
+                strokeColor="#9CA3AF"
+                strokeWidth={featured ? 5 : compact ? 3.5 : 4}
+                lineCap="round"
+                lineJoin="round"
+              />
+            ) : null}
+            {routeCoords.length > 1 ? (
+              <>
+                <Polyline
+                  coordinates={routeCoords}
+                  strokeColor="#FFFFFF"
+                  strokeWidth={featured ? 10 : compact ? 8 : 9}
+                  lineCap="round"
+                  lineJoin="round"
+                />
+                <Polyline
+                  coordinates={routeCoords}
+                  strokeColor="#2563EB"
+                  strokeWidth={featured ? 6 : compact ? 4 : 5}
+                  lineCap="round"
+                  lineJoin="round"
+                />
+              </>
+            ) : null}
             <Marker
               coordinate={shop}
-              title={order.businessName}
+              title={
+                phase === 'to_shop' ? `${order.businessName} · destino` : order.businessName
+              }
               description="Retirada"
               pinColor="#D97706"
             />
             <Marker
               coordinate={customer}
-              title="Pedido"
+              title={phase === 'to_customer' ? 'Cliente · destino' : 'Cliente'}
               description={
                 customerTarget.source
                   ? deliveryTargetLabel(customerTarget.source)
@@ -297,7 +399,7 @@ export function DriverRouteMap({
                 coordinate={driverPos}
                 title="Você"
                 description="Sua posição"
-                pinColor="#7C3AED"
+                pinColor="#2563EB"
               />
             ) : null}
           </MapView>
@@ -313,13 +415,15 @@ export function DriverRouteMap({
       <View style={styles.stats}>
         <View style={styles.stat}>
           <Text style={styles.statVal}>
-            {formatDistanceKm(displayLeg.distanceKm)}
+            {drawRoute ? formatDistanceKm(displayLeg.distanceKm) : '—'}
           </Text>
           <Text style={styles.statLbl}>distância</Text>
         </View>
         <View style={styles.divider} />
         <View style={styles.stat}>
-          <Text style={styles.statVal}>~{displayLeg.minutes} min</Text>
+          <Text style={styles.statVal}>
+            {drawRoute ? `~${displayLeg.minutes} min` : 'GPS'}
+          </Text>
           <Text style={styles.statLbl}>estimativa</Text>
         </View>
         <View style={styles.divider} />
@@ -339,10 +443,36 @@ export function DriverRouteMap({
         !compact ? (
           <>
             {gpsDenied ? (
-              <Text style={styles.hint}>
-                GPS sem permissão — mostrando rota loja → cliente. Ative a
-                localização para traçar a partir de você.
-              </Text>
+              <View style={{ gap: 4 }}>
+                <Text style={styles.hint}>
+                  GPS sem permissão — mostrando rota loja → cliente. Ative para
+                  traçar a partir de você.
+                </Text>
+                <ActivateGpsButton
+                  busy={gpsBusy}
+                  message={gpsMessage}
+                  compact
+                  onActivate={async () => {
+                    setGpsBusy(true);
+                    try {
+                      const access = await requestLocationAccess();
+                      if (access.ok && access.coords) {
+                        setGpsDenied(false);
+                        setGpsMessage(null);
+                        setDriverPos({
+                          latitude: access.coords.latitude,
+                          longitude: access.coords.longitude,
+                        });
+                        setGpsAttempt((n) => n + 1);
+                      } else {
+                        setGpsMessage(access.message);
+                      }
+                    } finally {
+                      setGpsBusy(false);
+                    }
+                  }}
+                />
+              </View>
             ) : (
               <Text style={styles.hint} numberOfLines={2}>
                 {displayLeg.source === 'osrm'
@@ -370,7 +500,7 @@ export function DriverRouteMap({
           >
             <Ionicons name="navigate" size={18} color="#fff" />
             <Text style={styles.navBtnText}>
-              Abrir navegação · Waze
+              Abrir navegação no Peça Já
             </Text>
           </TouchableOpacity>
         )

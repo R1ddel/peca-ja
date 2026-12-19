@@ -1,19 +1,21 @@
 /**
- * Credenciais salvas localmente (Expo Go / AsyncStorage).
- * Escopos separados: conta do app e login da equipe.
+ * Credenciais salvas localmente (AsyncStorage) quando o usuário marca “Lembrar de mim”.
+ * Escopos: cliente, equipe do comércio, entregador.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-export type SavedLoginScope = 'customer' | 'staff';
+export type SavedLoginScope = 'customer' | 'staff' | 'driver';
 
 export type SavedLogin = {
   email: string;
   password: string;
+  savedAt?: string;
 };
 
 const KEY: Record<SavedLoginScope, string> = {
   customer: '@pecaja_saved_login_customer_v1',
   staff: '@pecaja_saved_login_staff_v1',
+  driver: '@pecaja_saved_login_driver_v1',
 };
 
 export async function getSavedLogin(scope: SavedLoginScope): Promise<SavedLogin | null> {
@@ -23,10 +25,11 @@ export async function getSavedLogin(scope: SavedLoginScope): Promise<SavedLogin 
     const parsed = JSON.parse(raw) as Partial<SavedLogin>;
     const email = String(parsed?.email || '').trim().toLowerCase();
     if (!email) return null;
-    if (parsed?.password) {
-      await AsyncStorage.setItem(KEY[scope], JSON.stringify({ email, password: '' }));
-    }
-    return { email, password: '' };
+    return {
+      email,
+      password: String(parsed?.password || ''),
+      savedAt: parsed?.savedAt,
+    };
   } catch {
     return null;
   }
@@ -35,11 +38,12 @@ export async function getSavedLogin(scope: SavedLoginScope): Promise<SavedLogin 
 export async function saveLogin(
   scope: SavedLoginScope,
   email: string,
-  _password?: string
+  password?: string
 ): Promise<void> {
   const payload: SavedLogin = {
     email: email.trim().toLowerCase(),
-    password: '',
+    password: String(password || ''),
+    savedAt: new Date().toISOString(),
   };
   await AsyncStorage.setItem(KEY[scope], JSON.stringify(payload));
 }

@@ -19,6 +19,18 @@ function parseAllowlist(): string[] {
   return Array.from(new Set(merged));
 }
 
+/** Hosts Expo Hosting do Peça Já (produção + previews peca-ja--*.expo.app). */
+function isPecaJaExpoOrigin(origin: string): boolean {
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === 'peca-ja.expo.app' || host.startsWith('peca-ja--') && host.endsWith('.expo.app');
+  } catch {
+    return false;
+  }
+}
+
 /** Aplica CORS com allowlist. Nunca usa *. */
 export function applyCors(
   req: http.IncomingMessage,
@@ -26,7 +38,7 @@ export function applyCors(
 ): boolean {
   const origin = String(req.headers.origin || '').trim();
   const allowed = parseAllowlist();
-  if (origin && allowed.includes(origin)) {
+  if (origin && (allowed.includes(origin) || isPecaJaExpoOrigin(origin))) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
@@ -94,6 +106,21 @@ export function checkKeyedRateLimit(
 
 export function resetRateLimitBucketsForTests() {
   buckets.clear();
+}
+
+/** Limpa buckets em memória (redeploy / suporte). */
+export function clearRateLimitBuckets() {
+  buckets.clear();
+}
+
+/** Remove bloqueio de login de um e-mail (e opcionalmente o IP). */
+export function clearLoginRateLimits(email?: string, ip?: string) {
+  if (email) {
+    buckets.delete(`keyed:login-mail:${email.trim().toLowerCase()}`);
+  }
+  if (ip) {
+    buckets.delete(`${ip}:login`);
+  }
 }
 
 /** Lockout progressivo após PIN errado (admin). */

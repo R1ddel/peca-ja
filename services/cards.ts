@@ -328,6 +328,8 @@ export type ChargeSavedCardInput = {
   businessDeliveryFee?: number | null;
   deliveryFeeOverride?: number;
   discount?: number;
+  merchantDiscount?: number;
+  platformDiscount?: number;
   merchantAbsorbsDelivery?: number;
   itemUnits?: number;
   applicationId?: string;
@@ -370,6 +372,8 @@ export async function chargeSavedCard(
         businessDeliveryFee: opts.businessDeliveryFee,
         deliveryFeeOverride: opts.deliveryFeeOverride,
         discount: opts.discount,
+        merchantDiscount: opts.merchantDiscount,
+        platformDiscount: opts.platformDiscount,
         merchantAbsorbsDelivery: opts.merchantAbsorbsDelivery,
         itemUnits: opts.itemUnits,
         kind: opts.card.kind,
@@ -428,9 +432,14 @@ export async function waitCardPaymentApproved(
   while (Date.now() - started < timeoutMs) {
     try {
       const base = getApiBaseUrl();
+      const { getPlatformToken } = await import('@/services/platformSession');
+      const platformToken = await getPlatformToken();
       const res = await fetch(`${base}/api/payments/${encodeURIComponent(paymentId)}`, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          ...(platformToken ? { Authorization: `Bearer ${platformToken}` } : {}),
+        },
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok && data?.charge) {

@@ -108,17 +108,80 @@ export async function ensureDriverWallet(
   return created;
 }
 
+/** Saque pedido pelo motoboy (fila / HQ) — distinto do repasse automático do gateway. */
+function isUserRequestedWithdraw(e: DriverWalletEntry): boolean {
+  if (e.type !== 'withdrawal') return false;
+  if (e.id.startsWith('dwd_')) return true;
+  const d = e.description || '';
+  return /^Saque Pix/i.test(d);
+}
+
+/**
+ * Saldo da carteira na tela: só some quando o Pix é confirmado (pago).
+ * Saque do motoboy em análise NÃO reduz este valor.
+ * Repasse automático pendente do gateway continua descontando (crédito + débito juntos).
+ */
 export function driverAvailableBalance(wallet: DriverWallet | null | undefined): number {
   if (!wallet) return 0;
   let bal = 0;
   for (const e of wallet.entries) {
     if (e.type === 'credit') bal += e.amount;
     else if (e.type === 'reversal') bal -= e.amount;
-    else if (e.type === 'withdrawal' && (e.status === 'pending' || e.status === 'paid')) {
+    else if (e.type === 'withdrawal' && e.status === 'paid') bal -= e.amount;
+    else if (
+      e.type === 'withdrawal' &&
+      e.status === 'pending' &&
+      !isUserRequestedWithdraw(e)
+    ) {
       bal -= e.amount;
     }
   }
   return round2(Math.max(0, bal));
+}
+
+/** Total de saques do motoboy ainda em análise (reserva pra não sacar 2x). */
+export function driverPendingUserWithdrawTotal(
+  wallet: DriverWallet | null | undefined
+): number {
+  if (!wallet) return 0;
+  let s = 0;
+  for (const e of wallet.entries) {
+    if (e.type === 'withdrawal' && e.status === 'pending' && isUserRequestedWithdraw(e)) {
+      s += e.amount;
+    }
+  }
+  return round2(s);
+}
+
+/**
+ * Quanto ainda pode pedir de saque novo (saldo da tela − o que já está em análise).
+ */
+export function driverSpendableBalance(wallet: DriverWallet | null | undefined): number {
+  return round2(
+    Math.max(0, driverAvailableBalance(wallet) - driverPendingUserWithdrawTotal(wallet))
+  );
+}
+
+/**
+ * Valor mostrado em "Disponível": saldo da carteira (não some enquanto o Pix está em análise).
+ * - Sem ledger / ledger ~0: carteira local.
+ * - Ledger > 0: teto da nuvem, mas nunca abaixo do saldo local se a nuvem só zerou
+ *   porque o saque em análise já debitou o ledger (o Pix ainda não caiu).
+ */
+export function driverWithdrawableBalance(
+  wallet: DriverWallet | null | undefined,
+  ledgerBalance?: number | null
+): number {
+  const local = driverAvailableBalance(wallet);
+  const pending = driverPendingUserWithdrawTotal(wallet);
+  if (ledgerBalance == null || !Number.isFinite(ledgerBalance) || ledgerBalance < 0.01) {
+    return local;
+  }
+  // Ledger já descontou o saque em análise → nuvem ~0, mas a tela mantém o saldo.
+  if (pending >= 0.01 && ledgerBalance + pending + 0.009 >= local) {
+    return local;
+  }
+  return round2(Math.min(local, ledgerBalance));
 }
 
 export function driverTotalEarned(wallet: DriverWallet | null | undefined): number {
@@ -150,9 +213,105 @@ function hasCredit(wallet: DriverWallet, orderId: string): boolean {
   );
 }
 
+function hasOpenGatewayAutoWithdraw(wallet: DriverWallet, orderId: string): boolean {
+  return wallet.entries.some(
+    (e) =>
+      e.type === 'withdrawal' &&
+      e.orderId === orderId &&
+      (e.status === 'pending' || e.status === 'paid') &&
+      (e.id === `dgw_${orderId}` || (e.description || '').includes('Repasse automático'))
+  );
+}
+
+/** Pedidos demo/liga NÃO entram na carteira real (evita saldo fantasma tipo R$ 5). */
+function isDemoOrSyntheticOrderId(orderId?: string | null): boolean {
+  if (!orderId) return true;
+  const id = orderId.toUpperCase();
+  return (
+    id.startsWith('PJLEAGUE') ||
+    id.startsWith('PJFAIR') ||
+    id.startsWith('DEMO_') ||
+    id.includes('DEMO_ROUTE') ||
+    id.startsWith('DEMO')
+  );
+}
+
+/** Só credita frete após código do cliente + status entregue. */
+export function isDriverDeliveryCreditable(order: Order): boolean {
+  if (!order.driverId || !order.driverId.startsWith('da_')) return false;
+  if (order.status !== 'entregue') return false;
+  if (!order.deliveryVerifiedAt) return false;
+  if (isDemoOrSyntheticOrderId(order.id)) return false;
+  return driverEarningsOf(order) >= 0.01;
+}
+
+/** Gateway pagou o frete: credita e debita na hora — sem saldo duplicado pra saque. */
+export async function settleDriverWalletAfterGatewaySplit(
+  order: Order,
+  split: NonNullable<Order['gatewaySplit']>
+): Promise<DriverWallet | null> {
+  if (!isDriverDeliveryCreditable(order)) return null;
+  const status = split.driverStatus;
+  if (status !== 'paid' && status !== 'pending') return null;
+
+  const amount = round2(
+    typeof split.driverAmount === 'number' && split.driverAmount > 0
+      ? split.driverAmount
+      : driverEarningsOf(order)
+  );
+  if (amount < 0.01) return null;
+
+  const applicationId = order.driverId.replace(/^da_/, '');
+  const all = await loadAll();
+  let wallet = all.find((w) => w.driverId === order.driverId);
+  if (!wallet) {
+    wallet = emptyWallet(order.driverId, applicationId);
+    all.unshift(wallet);
+  }
+  if (hasOpenGatewayAutoWithdraw(wallet, order.id)) return wallet;
+
+  const now = new Date().toISOString();
+  const nextEntries = [...wallet.entries];
+  if (!hasCredit(wallet, order.id)) {
+    nextEntries.unshift({
+      id: `dcr_${order.id}`,
+      driverId: order.driverId,
+      type: 'credit',
+      amount,
+      orderId: order.id,
+      description: `Entrega ${order.businessName} · #${order.id.slice(-6).toUpperCase()}`,
+      createdAt: now,
+    });
+  }
+  nextEntries.unshift({
+    id: `dgw_${order.id}`,
+    driverId: order.driverId,
+    type: 'withdrawal',
+    amount,
+    orderId: order.id,
+    description: `Repasse automático Pix · frete #${order.id.slice(-6).toUpperCase()}`,
+    createdAt: now,
+    status: status === 'paid' ? 'paid' : 'pending',
+    paidAt: status === 'paid' ? now : null,
+  });
+
+  const next: DriverWallet = {
+    ...wallet,
+    entries: nextEntries,
+    updatedAt: now,
+  };
+  await saveAll(all.map((w) => (w.driverId === order.driverId ? next : w)));
+  return next;
+}
+
 export async function creditDeliveryToDriverWallet(order: Order): Promise<DriverWallet | null> {
-  if (!order.driverId || !order.driverId.startsWith('da_')) return null;
-  if (order.status !== 'entregue') return null;
+  if (!isDriverDeliveryCreditable(order)) return null;
+
+  const auto = order.gatewaySplit?.driverStatus;
+  if (auto === 'paid' || auto === 'pending') {
+    return settleDriverWalletAfterGatewaySplit(order, order.gatewaySplit!);
+  }
+
   const amount = driverEarningsOf(order);
   if (amount <= 0) return null;
 
@@ -248,8 +407,12 @@ export async function requestDriverWithdraw(params: {
   if (amount < DRIVER_MIN_WITHDRAW) {
     throw new Error(`Saque mínimo de R$ ${DRIVER_MIN_WITHDRAW.toFixed(2).replace('.', ',')}.`);
   }
-  if (amount > driverAvailableBalance(wallet)) {
-    throw new Error('Saldo insuficiente.');
+  if (amount > driverSpendableBalance(wallet)) {
+    throw new Error(
+      driverPendingUserWithdrawTotal(wallet) >= 0.01
+        ? 'Já existe um saque em análise. Aguarde o Pix cair pra pedir outro.'
+        : 'Saldo insuficiente.'
+    );
   }
   if (driverWithdrawalsToday(wallet) >= DRIVER_MAX_WITHDRAWS_PER_DAY) {
     throw new Error('Limite de saques de hoje atingido.');
@@ -260,7 +423,7 @@ export async function requestDriverWithdraw(params: {
     driverId: params.driverId,
     type: 'withdrawal',
     amount,
-    description: `Saque Pix · ${wallet.pixKeyType}`,
+    description: 'Saque Pix em análise',
     createdAt: new Date().toISOString(),
     status: 'pending',
     pixKey: wallet.pixKey,
@@ -274,6 +437,39 @@ export async function requestDriverWithdraw(params: {
   const all = await loadAll();
   await saveAll(all.map((w) => (w.driverId === params.driverId ? next : w)));
   return { wallet: next, entry };
+}
+
+export function driverWithdrawalStatusLabel(status?: DriverWithdrawalStatus): string {
+  if (status === 'paid') return 'Pago';
+  if (status === 'failed') return 'Falhou';
+  if (status === 'pending') return 'Em análise';
+  return '';
+}
+
+/** Mantém saque local como pendente (fila / MP ainda liquidando). */
+export async function markDriverWithdrawPending(
+  driverId: string,
+  entryId: string
+): Promise<DriverWallet | null> {
+  const all = await loadAll();
+  const wallet = all.find((w) => w.driverId === driverId);
+  if (!wallet) return null;
+  const nextEntries = wallet.entries.map((e) => {
+    if (e.id !== entryId || e.type !== 'withdrawal') return e;
+    if (e.status === 'paid' || e.status === 'failed') return e;
+    return {
+      ...e,
+      status: 'pending' as const,
+      description: 'Saque Pix em análise',
+    };
+  });
+  const next: DriverWallet = {
+    ...wallet,
+    entries: nextEntries,
+    updatedAt: new Date().toISOString(),
+  };
+  await saveAll(all.map((w) => (w.driverId === driverId ? next : w)));
+  return next;
 }
 
 /** Liquida saque (MVP: local; produção pode ligar no mesmo withdraw MP). */
@@ -314,16 +510,80 @@ export async function completeDriverWithdraw(
   return next;
 }
 
-/** Backfill créditos de entregas já concluídas. */
+/**
+ * Remove créditos locais que não correspondem a entrega real confirmada por código.
+ * Zera o “saldo fantasma” (ex.: R$ 5 de demo / pedido sem deliveryVerifiedAt).
+ */
+export async function purgeInvalidDriverCredits(
+  driverId: string,
+  orders: Order[]
+): Promise<DriverWallet | null> {
+  const all = await loadAll();
+  const wallet = all.find((w) => w.driverId === driverId);
+  if (!wallet) return null;
+
+  const byId = new Map(orders.map((o) => [o.id, o]));
+  let changed = false;
+  const entries = wallet.entries.filter((e) => {
+    if (e.type !== 'credit') return true;
+    if (isDemoOrSyntheticOrderId(e.orderId)) {
+      changed = true;
+      return false;
+    }
+    if (!e.orderId) {
+      changed = true;
+      return false;
+    }
+    const order = byId.get(e.orderId);
+    if (!order) {
+      changed = true;
+      return false;
+    }
+    if (!isDriverDeliveryCreditable({ ...order, driverId })) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+
+  if (!changed) return wallet;
+  const next: DriverWallet = {
+    ...wallet,
+    entries,
+    updatedAt: new Date().toISOString(),
+  };
+  await saveAll(all.map((w) => (w.driverId === driverId ? next : w)));
+  return next;
+}
+
+/** Backfill créditos só de entregas com código do cliente confirmado. */
 export async function syncDriverWalletFromOrders(
   driverId: string,
   applicationId: string,
   orders: Order[]
 ): Promise<DriverWallet> {
   await ensureDriverWallet(driverId, applicationId);
+  await purgeInvalidDriverCredits(driverId, orders);
   for (const o of orders) {
-    if (o.driverId === driverId && o.status === 'entregue') {
+    if (o.driverId === driverId && isDriverDeliveryCreditable(o)) {
       await creditDeliveryToDriverWallet(o);
+    }
+  }
+  // Extrato antigo: saque pendente sem rótulo claro parecia líquido.
+  const all = await loadAll();
+  const wallet = all.find((w) => w.driverId === driverId);
+  if (wallet) {
+    let changed = false;
+    const entries = wallet.entries.map((e) => {
+      if (e.type !== 'withdrawal' || e.status !== 'pending') return e;
+      if (e.description === 'Saque Pix em análise') return e;
+      changed = true;
+      return { ...e, description: 'Saque Pix em análise' };
+    });
+    if (changed) {
+      const next = { ...wallet, entries, updatedAt: new Date().toISOString() };
+      await saveAll(all.map((w) => (w.driverId === driverId ? next : w)));
+      return next;
     }
   }
   return (await getDriverWallet(driverId))!;

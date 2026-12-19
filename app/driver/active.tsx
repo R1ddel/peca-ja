@@ -45,7 +45,7 @@ export default function DriverActiveScreen() {
     [orders, fleetId]
   );
 
-  const gpsStatus = usePublishDriverLocation(
+  const { status: gpsStatus, retry: retryGps } = usePublishDriverLocation(
     app && fleetId
       ? {
           fleetId,
@@ -72,7 +72,10 @@ export default function DriverActiveScreen() {
     <MobileShell style={styles.screen}>
       <BackHeader title="Corridas ativas" fallbackHref="/driver" />
       <ScrollView contentContainerStyle={styles.list}>
-        <DriverGpsBanner status={list.length > 0 ? gpsStatus : 'idle'} />
+        <DriverGpsBanner
+          status={list.length > 0 ? gpsStatus : 'idle'}
+          onRetry={list.length > 0 ? retryGps : undefined}
+        />
         <ActiveRunsBlock
           variant="driver"
           orders={list}

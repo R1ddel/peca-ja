@@ -54,5 +54,6 @@ export function useDeliveryTarget(
   ) {
     return { point: geocoded.point, source: 'address', precise: true };
   }
+  // sync.point sempre vem de deliveryTargetFromOrder (com fallback por endereço).
   return sync;
 }

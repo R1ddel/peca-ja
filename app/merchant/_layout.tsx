@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { View, ActivityIndicator, StyleSheet, Text } from 'react-native';
+import { View, ActivityIndicator, StyleSheet, Text, Platform } from 'react-native';
 import { Stack, useFocusEffect, usePathname, router } from 'expo-router';
 import { MobileShell } from '@/components/MobileShell';
 import { useAuth } from '@/context/AuthContext';
 import { MerchantApplication, isMerchantPanelUnlocked } from '@/utils/partners';
-import { hydratePartnerShops } from '@/utils/merchantShop';
+import {
+  hydratePartnerShops,
+  hydratePartnerShopsLocal,
+  warmMerchantShopCache,
+} from '@/utils/merchantShop';
 import { resolveOperatorMerchantContext } from '@/utils/merchantStores';
 import {
   getValidStaffSession,
@@ -17,6 +21,8 @@ import {
   detachMerchantNotificationNavigator,
   registerMerchantPushToken,
 } from '@/services/merchantPush';
+import { registerExpoPushToken } from '@/services/expoPushToken';
+import { warmMerchantWalletCache } from '@/utils/merchantWallet';
 import { theme } from '@/constants/theme';
 import { MerchantNewOrderWatcher } from '@/components/MerchantNewOrderWatcher';
 import { MerchantChatWatcher } from '@/components/MerchantChatWatcher';
@@ -47,6 +53,7 @@ export default function MerchantLayout() {
   useEffect(() => {
     attachMerchantNotificationNavigator();
     void registerMerchantPushToken();
+    void registerExpoPushToken();
     return () => detachMerchantNotificationNavigator();
   }, []);
 
@@ -54,7 +61,10 @@ export default function MerchantLayout() {
     useCallback(() => {
       let cancelled = false;
       (async () => {
-        await hydratePartnerShops();
+        // Nunca dar setReady(false) em troca de rota: isso desmontava o <Stack />
+        // e o router voltava ao index (/merchant) — Pedidos/Saldo/Cardápio “não abriam”.
+        // Só espera storage local (saldo/cardápio em memória). Sem contexto/staff/nuvem.
+        await Promise.all([hydratePartnerShopsLocal(), warmMerchantWalletCache()]);
 
         if (isPublicStaffPath(pathname)) {
           if (!cancelled) {
@@ -64,11 +74,17 @@ export default function MerchantLayout() {
           return;
         }
 
-        const { app: found } = await resolveOperatorMerchantContext(user?.email);
+        if (!cancelled) setReady(true);
+
+        const { app: found, shop } = await resolveOperatorMerchantContext(user?.email);
         if (cancelled) return;
         setApp(found);
+        if (shop?.businessId) {
+          void warmMerchantWalletCache(shop.businessId);
+          void warmMerchantShopCache(shop.businessId);
+        }
 
-        // Sessão de função: expiração + isolamento de rota
+        // Sessão de função: expiração + isolamento de rota (depois da paint).
         const before = await import('@/utils/merchantTeam').then((m) => m.getStaffSession());
         const sess = await getValidStaffSession();
         if (before && !sess) {
@@ -99,7 +115,8 @@ export default function MerchantLayout() {
           return;
         }
 
-        if (!cancelled) setReady(true);
+        // Nuvem em segundo plano (merge seguro do cardápio).
+        void hydratePartnerShops({ cloud: true });
       })();
       return () => {
         cancelled = true;
@@ -127,7 +144,13 @@ export default function MerchantLayout() {
           <ShopAutoCloseWatcher />
         </>
       ) : null}
-      <Stack screenOptions={{ headerShown: false, animation: 'slide_from_right' }} />
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          animation: Platform.OS === 'web' ? 'none' : 'slide_from_right',
+          contentStyle: { flex: 1, backgroundColor: theme.colors.background },
+        }}
+      />
     </View>
   );
 }

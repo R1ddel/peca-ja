@@ -2,6 +2,7 @@
  * Cliente do sync na nuvem (API Expo no mesmo host do Metro / EXPO_PUBLIC_API_URL).
  */
 import { getApiBaseUrl } from '@/services/apiBase';
+import { getPlatformToken } from '@/services/platformSession';
 import {
   AnyMerchantSyncPayload,
   applyMerchantSyncPayload,
@@ -18,9 +19,14 @@ export type CloudSyncStatus = {
 
 async function postCloud(body: Record<string, unknown>) {
   const base = getApiBaseUrl();
+  const platformToken = await getPlatformToken();
   const res = await fetch(`${base}/api/merchant/cloud-sync`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(platformToken ? { Authorization: `Bearer ${platformToken}` } : {}),
+    },
     body: JSON.stringify(body),
   });
   let json: any = null;

@@ -15,6 +15,7 @@ import { useReviews } from '@/context/ReviewsContext';
 import { theme } from '@/constants/theme';
 import { BusinessReview, Order } from '@/types';
 import { getSimulatedCityLabel } from '@/utils/demoLocation';
+import { orderBelongsToShop, orderBelongsToUser } from '@/utils/orderOwnership';
 
 type Props = {
   businessId: string;
@@ -88,23 +89,33 @@ function ReviewCard({ review }: { review: BusinessReview }) {
 
 export function BusinessReviewsPanel({ businessId, businessName }: Props) {
   const { user } = useAuth();
-  const { orders } = useOrders();
+  const { myOrders } = useOrders();
   const { getReviewsForBusiness, getAverageForBusiness, hasReviewedOrder, addReview } =
     useReviews();
 
   const reviews = getReviewsForBusiness(businessId);
   const { average, count } = getAverageForBusiness(businessId);
 
-  const reviewableOrders = useMemo(() => {
+  const myShopOrders = useMemo(() => {
     if (!user) return [] as Order[];
-    return orders.filter(
+    return myOrders.filter(
       (o) =>
-        o.userId === user.id &&
-        o.businessId === businessId &&
-        o.status === 'entregue' &&
-        !hasReviewedOrder(o.id)
+        orderBelongsToUser(o, user) &&
+        orderBelongsToShop(o, businessId, businessName)
     );
-  }, [orders, user, businessId, hasReviewedOrder]);
+  }, [myOrders, user, businessId, businessName]);
+
+  const reviewableOrders = useMemo(() => {
+    return myShopOrders.filter(
+      (o) => o.status === 'entregue' && !hasReviewedOrder(o.id)
+    );
+  }, [myShopOrders, hasReviewedOrder]);
+
+  const activeShopOrders = useMemo(
+    () =>
+      myShopOrders.filter((o) => o.status !== 'entregue' && o.status !== 'cancelado'),
+    [myShopOrders]
+  );
 
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [rating, setRating] = useState(5);
@@ -137,8 +148,8 @@ export function BusinessReviewsPanel({ businessId, businessName }: Props) {
       rating,
       comment,
       driverRating,
-      driverId: activeOrder.driverId,
-      driverName: activeOrder.driverName,
+      driverId: activeOrder.driverId ?? undefined,
+      driverName: activeOrder.driverName ?? undefined,
     });
     setSubmitting(false);
 
@@ -177,8 +188,11 @@ export function BusinessReviewsPanel({ businessId, businessName }: Props) {
           <Text style={styles.formEmpty}>Entre na sua conta para avaliar.</Text>
         ) : reviewableOrders.length === 0 ? (
           <Text style={styles.formEmpty}>
-            Você ainda não tem pedido entregue neste comércio para avaliar. Faça um pedido e
-            volte depois da entrega.
+            {activeShopOrders.length > 0
+              ? `Você tem ${activeShopOrders.length === 1 ? 'um pedido em andamento' : `${activeShopOrders.length} pedidos em andamento`} em ${businessName}. A avaliação libera assim que a entrega for confirmada.`
+              : myShopOrders.some((o) => o.status === 'entregue')
+                ? 'Seus pedidos entregues nesta loja já foram avaliados. Faça um novo pedido para avaliar de novo.'
+                : `Você ainda não tem pedido entregue em ${businessName} para avaliar. Faça um pedido e volte depois da entrega.`}
           </Text>
         ) : (
           <>

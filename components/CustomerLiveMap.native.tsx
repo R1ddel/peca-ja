@@ -162,7 +162,7 @@ export function CustomerLiveMap({ order, viewer = 'customer', height = 220 }: Pr
         {routeCoords.length > 1 ? (
           <Polyline
             coordinates={routeCoords}
-            strokeColor={theme.colors.primary}
+            strokeColor="#2563EB"
             strokeWidth={4}
           />
         ) : null}

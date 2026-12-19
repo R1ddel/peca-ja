@@ -35,7 +35,10 @@ export function cashHandoffForOrder(order: Order): CashHandoff | null {
   const storeAmount =
     typeof order.establishmentAmount === 'number'
       ? roundMoney(Math.max(0, order.establishmentAmount))
-      : resolveEstablishmentAmount(order.subtotal, order.discount ?? 0);
+      : resolveEstablishmentAmount(
+          order.subtotal,
+          order.merchantDiscount ?? 0
+        );
   return {
     mode: order.deliveryBy === 'store' ? 'store' : 'app',
     storeAmount,

@@ -4,6 +4,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, router } from 'expo-router';
 import { useOrders } from '@/context/OrdersContext';
 import { DriverRouteMap } from '@/components/DriverRouteMap';
+import { driverRoutePhase } from '@/utils/driverRoute';
+/** Web: o botão Ativar GPS fica dentro do DriverRouteMap quando a permissão falha. */
 
 function paramStr(v: string | string[] | undefined) {
   if (Array.isArray(v)) return v[0] ?? '';
@@ -15,6 +17,7 @@ export default function DriverNavScreen() {
   const id = paramStr(useLocalSearchParams<{ id?: string }>().id);
   const { getOrder } = useOrders();
   const order = getOrder(id);
+  const phase = order ? driverRoutePhase(order) : null;
 
   return (
     <View style={styles.root}>
@@ -24,7 +27,21 @@ export default function DriverNavScreen() {
           <Text style={styles.backText}>Sair do mapa</Text>
         </TouchableOpacity>
       </View>
-      {order ? (
+      {order && phase === 'done' ? (
+        <View style={styles.missing}>
+          <Ionicons name="checkmark-circle" size={52} color="#34D399" />
+          <Text style={styles.missingTitle}>Entrega concluída</Text>
+          <Text style={styles.missingSub}>
+            Código do cliente confirmado. A rota encerrou automaticamente.
+          </Text>
+          <TouchableOpacity
+            style={styles.back}
+            onPress={() => router.replace('/driver' as any)}
+          >
+            <Text style={styles.backText}>Voltar ao painel</Text>
+          </TouchableOpacity>
+        </View>
+      ) : order ? (
         <DriverRouteMap order={order} trackDriver featured fullscreen />
       ) : (
         <View style={styles.missing}>
@@ -55,7 +72,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
   },
   backText: { color: '#fff', fontWeight: '800', fontSize: 15 },
-  missing: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
+  missing: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+    gap: 10,
+  },
   missingTitle: { color: '#fff', fontSize: 18, fontWeight: '800' },
   missingSub: { color: 'rgba(255,255,255,0.7)', marginTop: 8, textAlign: 'center' },
 });

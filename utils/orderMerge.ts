@@ -80,6 +80,26 @@ export function mergeOrderFields(prev: Order, incoming: Order): Order {
       delete merged[key];
     }
   }
+  // Códigos de verificação: nunca apagar se o remoto omitiu; se divergirem, o
+  // primeiro que já existia vence (nascem no create e não podem “reinventar”).
+  if (!incoming.pickupCode && prev.pickupCode) {
+    merged.pickupCode = prev.pickupCode;
+  } else if (
+    prev.pickupCode &&
+    incoming.pickupCode &&
+    prev.pickupCode !== incoming.pickupCode
+  ) {
+    merged.pickupCode = prev.pickupCode;
+  }
+  if (!incoming.deliveryCode && prev.deliveryCode) {
+    merged.deliveryCode = prev.deliveryCode;
+  } else if (
+    prev.deliveryCode &&
+    incoming.deliveryCode &&
+    prev.deliveryCode !== incoming.deliveryCode
+  ) {
+    merged.deliveryCode = prev.deliveryCode;
+  }
   return graftDeliverySignals(merged, prev);
 }
 
@@ -121,6 +141,7 @@ export function clearedDriverAssignment(order: Order): Order {
     driverVehicle: null,
     offeredToDriverId: null,
     offerExpiresAt: null,
+    offerOpenAt: null,
     offerDeclinedBy: [],
     updatedAt: new Date().toISOString(),
   };

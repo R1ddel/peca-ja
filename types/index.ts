@@ -163,8 +163,22 @@ export interface Order {
   items: CartItem[];
   subtotal: number;
   deliveryFee: number;
-  /** Desconto de clube / promo aplicado no checkout. */
+  /** Desconto total no total do cliente (clube + cupom da loja). */
   discount?: number;
+  /**
+   * Parte do desconto bancada pela loja (cupom/promo do merchant).
+   * É o único valor que reduz `establishmentAmount` / crédito na carteira.
+   */
+  merchantDiscount?: number;
+  /** Código do cupom da loja aplicado (se houver). */
+  couponCode?: string;
+  /** Id da promoção da loja (AsyncStorage). */
+  merchantPromoId?: string;
+  /**
+   * Cota por cliente da promoção no momento do pedido (snapshot).
+   * A definição vive em `MerchantPromo.maxPerCustomer`.
+   */
+  couponMaxPerCustomer?: number;
   total: number;
   status: OrderStatus;
   address: string;
@@ -270,12 +284,21 @@ export interface Order {
   deliveryVerifiedAt?: string;
   /** Quando a cozinha marcou o pedido como pronto para retirada. */
   kitchenReadyAt?: string;
+  /** Quando o entregador marcou chegada na loja. */
+  driverArrivedShopAt?: string;
+  /** Quando o entregador marcou chegada no endereço do cliente. */
+  driverArrivedCustomerAt?: string;
   /**
    * Fila justa: oferta exclusiva ao entregador (fleetId `da_…`).
    * Só esse motoboy vê/aceita até expirar.
    */
   offeredToDriverId?: string | null;
   offerExpiresAt?: string | null;
+  /**
+   * Fase aberta: a oferta exclusiva expirou ou foi recusada.
+   * Qualquer motoboy online da mesma cidade pode aceitar.
+   */
+  offerOpenAt?: string | null;
   /** Motoboys que recusaram esta corrida nesta rodada. */
   offerDeclinedBy?: string[];
   /** Linhas do pedido já separadas/montadas na cozinha (lineId). */

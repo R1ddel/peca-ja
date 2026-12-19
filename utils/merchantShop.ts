@@ -19,6 +19,69 @@ import type { ShopPaymentMethod } from '@/utils/paymentMethods';
 import type { ShopDeliveryMode } from '@/utils/shopDelivery';
 
 const KEY = '@pecaja_merchant_shops_v1';
+const ACTIVE_SHOP_KEY = '@pecaja_merchant_shop_active_biz';
+
+/** Cache em memória — cardápio na 1ª paint sem esperar AsyncStorage/nuvem. */
+let shopCache: MerchantShop[] | null = null;
+let lastActiveBusinessId: string | null = null;
+let shopMetaHydrated = false;
+let localWarmInFlight: Promise<MerchantShop[]> | null = null;
+let cloudHydrateInFlight: Promise<MerchantShop[]> | null = null;
+
+function setShopCache(list: MerchantShop[]) {
+  shopCache = list;
+  if (!lastActiveBusinessId && list.length === 1) {
+    lastActiveBusinessId = list[0].businessId;
+  }
+}
+
+function touchActiveShop(businessId: string, persist = false) {
+  if (!businessId) return;
+  const changed = lastActiveBusinessId !== businessId;
+  lastActiveBusinessId = businessId;
+  if (persist && changed) {
+    void AsyncStorage.setItem(ACTIVE_SHOP_KEY, businessId).catch(() => {});
+  }
+}
+
+async function hydrateShopMeta() {
+  if (shopMetaHydrated) return;
+  shopMetaHydrated = true;
+  try {
+    const active = await AsyncStorage.getItem(ACTIVE_SHOP_KEY);
+    if (active) lastActiveBusinessId = active;
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Une cardápios por id — local ganha no conflito (itens cadastrados na loja). */
+export function mergeShopMenus(local: MenuItem[] = [], remote: MenuItem[] = []): MenuItem[] {
+  const map = new Map<string, MenuItem>();
+  for (const m of remote) map.set(m.id, m);
+  for (const m of local) map.set(m.id, m);
+  return Array.from(map.values());
+}
+
+function mergeRemoteShop(prev: MerchantShop | undefined, remote: MerchantShop): MerchantShop {
+  if (!prev) return remote;
+  const remoteTime = +new Date(remote.updatedAt || 0);
+  const localTime = +new Date(prev.updatedAt || 0);
+  const menu = mergeShopMenus(prev.menu || [], remote.menu || []);
+  // Nunca trocar loja local por remota “mais nova” com cardápio vazio/menor sem unir.
+  if (remoteTime >= localTime) {
+    return {
+      ...remote,
+      menu,
+      // Preserva campos locais críticos se remote veio truncado
+      applicationId: remote.applicationId || prev.applicationId,
+    };
+  }
+  return {
+    ...prev,
+    menu,
+  };
+}
 
 export type MerchantShop = {
   applicationId: string;
@@ -100,15 +163,22 @@ export function partnerBusinessId(applicationId: string): string {
 async function loadAll(): Promise<MerchantShop[]> {
   try {
     const raw = await AsyncStorage.getItem(KEY);
-    if (!raw) return [];
+    if (!raw) {
+      setShopCache([]);
+      return [];
+    }
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const list = Array.isArray(parsed) ? (parsed as MerchantShop[]) : [];
+    setShopCache(list);
+    return list;
   } catch {
+    setShopCache([]);
     return [];
   }
 }
 
 async function saveAll(list: MerchantShop[], syncShops?: MerchantShop[]) {
+  setShopCache(list);
   await AsyncStorage.setItem(KEY, JSON.stringify(list));
   setPartnerBusinessesCache(
     filterActiveShopsForCatalog(await stampShopBilling(list)).map(shopToBusiness)
@@ -120,6 +190,57 @@ async function saveAll(list: MerchantShop[], syncShops?: MerchantShop[]) {
     await Promise.all(toSync.map((shop) => platformUpsertShop(shop)));
   } catch {
     /* API offline */
+  }
+}
+
+/** Snapshot síncrono da loja ativa (cardápio na 1ª paint). */
+export function peekActiveMerchantShop(): MerchantShop | null {
+  if (!shopCache?.length) return null;
+  if (lastActiveBusinessId) {
+    const hit = shopCache.find((s) => s.businessId === lastActiveBusinessId);
+    if (hit) return hit;
+  }
+  return shopCache[0] ?? null;
+}
+
+export function peekMerchantShopByApplicationId(applicationId: string): MerchantShop | null {
+  if (!shopCache?.length || !applicationId) return null;
+  return shopCache.find((s) => s.applicationId === applicationId) ?? null;
+}
+
+export function peekMerchantShopByBusinessId(businessId: string): MerchantShop | null {
+  if (!shopCache?.length || !businessId) return null;
+  touchActiveShop(businessId);
+  return shopCache.find((s) => s.businessId === businessId) ?? null;
+}
+
+/** Só storage local (+ meta) — não espera nuvem. */
+export async function warmMerchantShopCache(businessId?: string | null): Promise<MerchantShop[]> {
+  if (shopCache != null && shopMetaHydrated) {
+    if (businessId) touchActiveShop(businessId, true);
+    setPartnerBusinessesCache(
+      filterActiveShopsForCatalog(await stampShopBilling(shopCache)).map(shopToBusiness)
+    );
+    return shopCache;
+  }
+  if (localWarmInFlight) {
+    const list = await localWarmInFlight;
+    if (businessId) touchActiveShop(businessId, true);
+    return list;
+  }
+  localWarmInFlight = (async () => {
+    await hydrateShopMeta();
+    return loadAll();
+  })();
+  try {
+    const list = await localWarmInFlight;
+    setPartnerBusinessesCache(
+      filterActiveShopsForCatalog(await stampShopBilling(list)).map(shopToBusiness)
+    );
+    if (businessId) touchActiveShop(businessId, true);
+    return list;
+  } finally {
+    localWarmInFlight = null;
   }
 }
 
@@ -254,33 +375,58 @@ export function applyProximityToBusinesses(
     .sort((a, b) => (a.distanceKm ?? 999) - (b.distanceKm ?? 999));
 }
 
-/** Atualiza cache em memória (home do cliente). */
-export async function hydratePartnerShops(): Promise<MerchantShop[]> {
-  let list = await loadAll();
-  try {
-    const { platformListShops, asPlatformShops } = await import('@/services/platformClient');
-    const remote = await platformListShops();
-    if (remote?.ok) {
-      const remoteShops = asPlatformShops(remote);
-      if (remoteShops.length) {
-        const byId = new Map(list.map((s) => [s.businessId, s]));
-        for (const shop of remoteShops) {
-          const prev = byId.get(shop.businessId);
-          if (!prev || +new Date(shop.updatedAt) >= +new Date(prev.updatedAt)) {
-            byId.set(shop.businessId, shop);
-          }
-        }
-        list = Array.from(byId.values());
-        await AsyncStorage.setItem(KEY, JSON.stringify(list));
-      }
-    }
-  } catch {
-    /* offline */
+/**
+ * Local first (rápido), nuvem depois.
+ * Merge de cardápio por união de ids — evita a nuvem apagar itens salvos no aparelho.
+ */
+export async function hydratePartnerShops(opts?: {
+  cloud?: boolean;
+}): Promise<MerchantShop[]> {
+  const wantCloud = opts?.cloud !== false;
+  let list = await warmMerchantShopCache();
+
+  if (!wantCloud) {
+    return list;
   }
-  setPartnerBusinessesCache(
-    filterActiveShopsForCatalog(await stampShopBilling(list)).map(shopToBusiness)
-  );
-  return list;
+
+  if (cloudHydrateInFlight) return cloudHydrateInFlight;
+
+  cloudHydrateInFlight = (async () => {
+    try {
+      const { platformListShops, asPlatformShops } = await import('@/services/platformClient');
+      const remote = await platformListShops();
+      if (remote?.ok) {
+        const remoteShops = asPlatformShops(remote);
+        if (remoteShops.length) {
+          const local = shopCache ?? (await loadAll());
+          const byId = new Map(local.map((s) => [s.businessId, s]));
+          for (const shop of remoteShops) {
+            byId.set(shop.businessId, mergeRemoteShop(byId.get(shop.businessId), shop));
+          }
+          list = Array.from(byId.values());
+          setShopCache(list);
+          await AsyncStorage.setItem(KEY, JSON.stringify(list));
+        }
+      }
+    } catch {
+      /* offline */
+    }
+    setPartnerBusinessesCache(
+      filterActiveShopsForCatalog(await stampShopBilling(list)).map(shopToBusiness)
+    );
+    return list;
+  })();
+
+  try {
+    return await cloudHydrateInFlight;
+  } finally {
+    cloudHydrateInFlight = null;
+  }
+}
+
+/** Só local — use no boot do painel pra não bloquear em list_shops. */
+export async function hydratePartnerShopsLocal(): Promise<MerchantShop[]> {
+  return hydratePartnerShops({ cloud: false });
 }
 
 export async function getAllMerchantShops(): Promise<MerchantShop[]> {
@@ -291,11 +437,14 @@ export async function getShopByApplicationId(
   applicationId: string
 ): Promise<MerchantShop | null> {
   const list = await loadAll();
-  return list.find((s) => s.applicationId === applicationId) ?? null;
+  const shop = list.find((s) => s.applicationId === applicationId) ?? null;
+  if (shop) touchActiveShop(shop.businessId, true);
+  return shop;
 }
 
 export async function getShopByBusinessId(businessId: string): Promise<MerchantShop | null> {
   const list = await loadAll();
+  touchActiveShop(businessId, true);
   return list.find((s) => s.businessId === businessId) ?? null;
 }
 

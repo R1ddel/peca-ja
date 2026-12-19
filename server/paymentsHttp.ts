@@ -5,7 +5,7 @@
 import { POST as postPix } from '@/app/api/payments/pix+api';
 import { GET as getPayment } from '@/app/api/payments/[id]+api';
 import { POST as postWithdraw } from '@/app/api/payments/withdraw+api';
-import { POST as postWebhook } from '@/app/api/payments/webhook+api';
+import { GET as getWebhook, POST as postWebhook } from '@/app/api/payments/webhook+api';
 import { POST as postCardCharge } from '@/app/api/payments/card/charge+api';
 import { POST as postCardSave } from '@/app/api/payments/card/save+api';
 import { POST as postRefund } from '@/app/api/payments/refund+api';
@@ -13,6 +13,7 @@ import { POST as postOrderCredit } from '@/app/api/payments/order-credit+api';
 import { POST as postSplitRelease } from '@/app/api/payments/split-release+api';
 import { POST as postPayoutProfile } from '@/app/api/payments/payout-profile+api';
 import { POST as postPlanStatus } from '@/app/api/payments/plan-status+api';
+import { POST as postPlanGrant } from '@/app/api/payments/plan-grant+api';
 
 function json(data: unknown, status = 200) {
   return Response.json(data, { status });
@@ -29,6 +30,37 @@ function norm(pathname: string): string {
  * Retorna null se o path não for de pagamentos.
  */
 export async function handlePaymentsRequest(request: Request): Promise<Response | null> {
+  try {
+    return await dispatchPayments(request);
+  } catch (err: any) {
+    console.error('[payments]', err?.message || err);
+    const msg = String(err?.message || err || '').toLowerCase();
+    const code = String(err?.code || '');
+    const transient =
+      code === 'MP_NETWORK' ||
+      msg.includes('timeout') ||
+      msg.includes('econnreset') ||
+      msg.includes('fetch failed') ||
+      (msg.includes('mercado pago') && msg.includes('network')) ||
+      msg.includes('503') ||
+      msg.includes('502');
+    return json(
+      {
+        ok: false,
+        code: transient ? 'UNAVAILABLE' : 'SERVER',
+        message: transient
+          ? 'Pagamentos temporariamente indisponíveis. Tente de novo em instantes.'
+          : process.env.NODE_ENV === 'production'
+            ? 'Erro no pagamento. Já registramos — tente de novo.'
+            : err?.message || 'Erro no pagamento.',
+        retryAfter: transient ? 3 : undefined,
+      },
+      transient ? 503 : 500
+    );
+  }
+}
+
+async function dispatchPayments(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   const path = norm(url.pathname);
   const method = (request.method || 'GET').toUpperCase();
@@ -67,8 +99,16 @@ export async function handlePaymentsRequest(request: Request): Promise<Response 
     return postWebhook(request);
   }
 
+  if (path === '/api/payments/webhook' && method === 'GET') {
+    return getWebhook();
+  }
+
   if (path === '/api/payments/plan-status' && method === 'POST') {
     return postPlanStatus(request);
+  }
+
+  if (path === '/api/payments/plan-grant' && method === 'POST') {
+    return postPlanGrant(request);
   }
 
   if (path === '/api/payments/card/charge' && method === 'POST') {
@@ -92,6 +132,7 @@ export async function handlePaymentsRequest(request: Request): Promise<Response 
       'payout-profile',
       'webhook',
       'plan-status',
+      'plan-grant',
       'card',
     ]);
     if (!reserved.has(id.toLowerCase())) {

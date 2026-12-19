@@ -83,6 +83,7 @@ export function MerchantChatWatcher() {
       preview: newest.preview,
       orderId: newest.orderId,
       peer: newest.peer,
+      orderStatus: order?.status,
     });
   }, [businessId, mine]);
 

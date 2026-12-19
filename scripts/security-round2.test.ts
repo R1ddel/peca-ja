@@ -29,6 +29,11 @@ import {
 } from '../server/security';
 import { handlePlatformAction } from '../services/platformEngine';
 import { fleetHeartbeat, verifyDriverToken } from '../services/fleetEngine';
+import {
+  setMpPaidLookupForTests,
+  setMpPaidSearchForTests,
+} from '../services/mpOrderPaymentGate';
+import type { Order } from '../types';
 
 let failed = 0;
 let passed = 0;
@@ -279,6 +284,189 @@ await test('P3 list_shops filtra Recheck/teste', async () => {
   assert.equal(listed.ok, true);
   const names = (listed.shops || []).map((s: { name?: string }) => String(s.name || ''));
   assert.equal(names.some((n: string) => /recheck|\bteste\b/i.test(n)), false);
+});
+
+function paidOrderFixture(userId: string, patch?: Partial<Order>): Order {
+  const now = new Date().toISOString();
+  return {
+    id: `PJSEC${Date.now().toString().slice(-8)}`,
+    userId,
+    businessId: 'biz_sec_gate',
+    businessName: 'Loja Gate',
+    businessImage: '',
+    items: [],
+    subtotal: 30,
+    deliveryFee: 5,
+    total: 37,
+    status: 'confirmado',
+    paymentConfirmed: true,
+    paymentMethod: 'Pix',
+    paymentProvider: 'mercadopago',
+    paymentId: 'ORDTESTPAID1',
+    address: 'Rua Teste, 1',
+    createdAt: now,
+    updatedAt: now,
+    estimatedDelivery: '30-45 min',
+    ...patch,
+  };
+}
+
+await test('P0-5 pedido pago sem confirmação MP não grava', async () => {
+  setMpPaidLookupForTests(async () => ({
+    id: 'ORDTESTPAID1',
+    status: 'awaiting_payment',
+    amount: 37,
+    externalReference: 'draft_sec',
+    rawStatus: 'pending',
+  }));
+  setMpPaidSearchForTests(async () => null);
+  try {
+    const stamp = Date.now();
+    const reg = await handlePlatformAction({
+      action: 'register',
+      name: 'QA Gate',
+      email: `sec_gate_${stamp}@pecaja.local`,
+      phone: '11999999999',
+      password: 'senha123',
+      address: 'Mucugê',
+    });
+    assert.equal(reg.ok, true);
+    const token = reg.token as string;
+    const userId = (reg.user?.id || reg.userId) as string;
+    const order = paidOrderFixture(userId);
+    const up = await handlePlatformAction({
+      action: 'upsert_order',
+      token,
+      order,
+    });
+    assert.equal(up.ok, false);
+    assert.equal(up.code, 'NOT_PAID');
+    const listed = await handlePlatformAction({ action: 'list_orders', token });
+    const found = (listed.orders || []).find((o: Order) => o.id === order.id);
+    assert.equal(found, undefined);
+  } finally {
+    setMpPaidLookupForTests(null);
+    setMpPaidSearchForTests(null);
+  }
+});
+
+await test('P0-5 pedido pago só grava depois do MP confirmar', async () => {
+  setMpPaidLookupForTests(async (id) => ({
+    id,
+    status: 'paid',
+    amount: 37,
+    externalReference: 'draft_sec',
+    rawStatus: 'processed',
+  }));
+  try {
+    const stamp = Date.now();
+    const reg = await handlePlatformAction({
+      action: 'register',
+      name: 'QA Gate Ok',
+      email: `sec_gate_ok_${stamp}@pecaja.local`,
+      phone: '11999999999',
+      password: 'senha123',
+      address: 'Mucugê',
+    });
+    assert.equal(reg.ok, true);
+    const token = reg.token as string;
+    const userId = (reg.user?.id || reg.userId) as string;
+    const order = paidOrderFixture(userId, { paymentId: `ORDTESTOK${stamp}` });
+    const up = await handlePlatformAction({
+      action: 'upsert_order',
+      token,
+      order,
+    });
+    assert.equal(up.ok, true);
+    assert.equal(up.order?.paymentConfirmed, true);
+  } finally {
+    setMpPaidLookupForTests(null);
+    setMpPaidSearchForTests(null);
+  }
+});
+
+await test('P0 mídia: upload sem sessão é recusado', async () => {
+  const { handleMediaRequest } = await import('../server/mediaHttp');
+  const tinyPng =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  let statusCode = 0;
+  const fakeRes = {
+    writeHead: (code: number) => {
+      statusCode = code;
+    },
+    end: () => {},
+  } as any;
+  const fakeReq = {
+    method: 'POST',
+    headers: { host: 'localhost:8787' },
+    socket: { remoteAddress: '203.0.113.80' },
+  } as any;
+  const handled = await handleMediaRequest(
+    fakeReq,
+    fakeRes,
+    new URL('http://localhost:8787/api/media/upload'),
+    JSON.stringify({ dataBase64: tinyPng, mimeType: 'image/png', kind: 'logo' })
+  );
+  assert.equal(handled, true);
+  assert.equal(statusCode, 401);
+});
+
+await test('P0 pedido: outro usuário não altera pedido alheio', async () => {
+  setMpPaidLookupForTests(async (id) => ({
+    id,
+    status: 'paid',
+    amount: 37,
+    externalReference: 'draft_sec',
+    rawStatus: 'processed',
+  }));
+  try {
+    const stamp = Date.now();
+    const owner = await handlePlatformAction({
+      action: 'register',
+      name: 'Dono',
+      email: `sec_owner_${stamp}@pecaja.local`,
+      phone: '11999999991',
+      password: 'senha123',
+      address: 'Mucugê',
+    });
+    const stranger = await handlePlatformAction({
+      action: 'register',
+      name: 'Estranho',
+      email: `sec_stranger_${stamp}@pecaja.local`,
+      phone: '11999999992',
+      password: 'senha123',
+      address: 'Mucugê',
+    });
+    assert.equal(owner.ok, true);
+    assert.equal(stranger.ok, true);
+    const order = paidOrderFixture(owner.user?.id || owner.userId, {
+      paymentId: `ORDTESTIDOR${stamp}`,
+      status: 'confirmado',
+    });
+    const created = await handlePlatformAction({
+      action: 'upsert_order',
+      token: owner.token,
+      order,
+    });
+    assert.equal(created.ok, true);
+    const hijack = await handlePlatformAction({
+      action: 'upsert_order',
+      token: stranger.token,
+      order: { ...order, status: 'cancelado', userId: stranger.user?.id || stranger.userId },
+    });
+    assert.equal(hijack.ok, false);
+    assert.equal(hijack.code, 'AUTH');
+    const still = await handlePlatformAction({
+      action: 'get_order',
+      token: owner.token,
+      id: order.id,
+    });
+    assert.equal(still.ok, true);
+    assert.equal(still.order?.status, 'confirmado');
+  } finally {
+    setMpPaidLookupForTests(null);
+    setMpPaidSearchForTests(null);
+  }
 });
 
 console.log(`\n${passed} passou, ${failed} falhou`);

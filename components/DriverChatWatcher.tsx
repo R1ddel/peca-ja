@@ -83,11 +83,13 @@ export function DriverChatWatcher() {
       body: newest.preview,
     });
 
+    const order = list.find((o) => o.id === newest.orderId);
     void alertIncomingChat({
       title: `💬 ${who} no chat da entrega`,
       preview: newest.preview,
       orderId: newest.orderId,
       peer: 'driver',
+      orderStatus: order?.status,
     });
   }, [fleetId, mine]);
 

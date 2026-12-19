@@ -247,6 +247,18 @@ export async function platformLedgerList(
   return post({ action: 'ledger_list', ownerType, ownerId, token });
 }
 
+export async function platformMyWithdrawals(
+  token: string,
+  opts?: { ownerType?: 'driver' | 'merchant'; businessId?: string }
+): Promise<PlatformResult | null> {
+  return post({
+    action: 'my_withdrawals',
+    token,
+    ownerType: opts?.ownerType || 'driver',
+    businessId: opts?.businessId,
+  } as any);
+}
+
 export async function platformLedgerPost(
   entry: Omit<LedgerEntry, 'id' | 'createdAt'> & { id?: string; createdAt?: string },
   token?: string | null
@@ -481,6 +493,50 @@ export async function platformAdminLedgerAdjust(
 ) {
   return post({ action: 'admin_ledger_adjust', token, ...input });
 }
+export async function platformAdminWithdrawalsList(
+  token: string,
+  status: 'pending' | 'paid' | 'cancelled' | 'all' = 'pending'
+) {
+  return post({ action: 'admin_withdrawals_list', token, status } as any);
+}
+export async function platformAdminRefundsList(token: string) {
+  return post({ action: 'admin_refunds_list', token } as any);
+}
+export async function platformAdminRefundMarkManual(
+  token: string,
+  orderId: string,
+  opts?: { receipt?: string; note?: string }
+) {
+  return post({
+    action: 'admin_refund_mark_manual',
+    token,
+    orderId,
+    receipt: opts?.receipt,
+    note: opts?.note,
+  } as any);
+}
+export async function platformAdminRefundPaymentLookup(token: string, paymentId: string) {
+  return post({ action: 'admin_refund_payment_lookup', token, paymentId } as any);
+}
+export async function platformAdminWithdrawalMarkPaid(
+  token: string,
+  id: string,
+  note?: string,
+  receipt?: string
+) {
+  return post({ action: 'admin_withdrawal_mark_paid', token, id, note, receipt } as any);
+}
+export async function platformAdminWithdrawalSetAmount(
+  token: string,
+  id: string,
+  amount: number,
+  reason?: string
+) {
+  return post({ action: 'admin_withdrawal_set_amount', token, id, amount, reason } as any);
+}
+export async function platformAdminWithdrawalCancel(token: string, id: string, reason?: string) {
+  return post({ action: 'admin_withdrawal_cancel', token, id, reason } as any);
+}
 export async function platformSyncDriverApplication(
   token: string,
   application: {
@@ -495,6 +551,34 @@ export async function platformSyncDriverApplication(
   }
 ) {
   return post({ action: 'sync_driver_application', token, application });
+}
+
+/** Sobe cadastro de comerciante/entregador para a nuvem (dispara e-mail de boas-vindas). */
+export async function platformSyncPartnerApplication(application: {
+  id: string;
+  role: 'merchant' | 'driver';
+  status?: string;
+  name: string;
+  email: string;
+  phone?: string;
+  businessName?: string;
+  city?: string;
+  document?: string;
+  notes?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  raw?: Record<string, unknown>;
+}) {
+  return post({
+    action: 'sync_partner_application',
+    application: {
+      ...application,
+      status: (application.status as any) || 'pending',
+      phone: application.phone || '',
+      updatedAt: application.updatedAt || new Date().toISOString(),
+      createdAt: application.createdAt || new Date().toISOString(),
+    },
+  });
 }
 export async function platformAdminListApplications(
   token: string,

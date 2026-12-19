@@ -101,9 +101,7 @@ export default function AddressesScreen() {
           />
         }
       >
-        <Text style={styles.hint}>
-          Guarde até 5 endereços neste aparelho para agilizar o checkout.
-        </Text>
+        <Text style={styles.hint}>Até 5 endereços salvos.</Text>
 
         <View style={styles.form}>
           <Input

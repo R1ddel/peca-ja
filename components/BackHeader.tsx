@@ -17,7 +17,7 @@ type BackHeaderProps = {
   preferFallback?: boolean;
   /** Params opcionais ao usar fallback (ex.: restaurar busca). */
   fallbackParams?: Record<string, string>;
-  /** Cabeçalho verde institucional (referência visual do cliente). */
+  /** Cabeçalho verde institucional (padrão do app). Use `default` só se precisar do estilo claro. */
   variant?: 'default' | 'brand';
   right?: React.ReactNode;
   subtitle?: string;
@@ -28,7 +28,7 @@ export function BackHeader({
   fallbackHref = '/(tabs)',
   preferFallback = false,
   fallbackParams,
-  variant = 'default',
+  variant = 'brand',
   right,
   subtitle,
 }: BackHeaderProps) {
@@ -124,13 +124,15 @@ const styles = StyleSheet.create({
   wrapperBrand: {
     backgroundColor: 'transparent',
     borderBottomWidth: 0,
+    paddingBottom: theme.spacing.md,
+    minHeight: 112,
     ...theme.shadow.soft,
   },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: theme.spacing.md,
-    minHeight: 44,
+    minHeight: 52,
   },
   backBtn: {
     flexDirection: 'row',

@@ -15,6 +15,7 @@ import {
   reverseLedgerCreditsForOrder,
 } from '@/services/orderLedgerServer';
 import { shouldCreditDriverLedger, shouldCreditMerchantLedger } from '@/services/marketplaceSplit';
+import { assertOrderPaidOnMercadoPago } from '@/services/mpOrderPaymentGate';
 
 type Body = {
   phase?: 'paid' | 'delivered' | 'reverse' | 'cash-fee';
@@ -85,6 +86,18 @@ export async function POST(request: Request) {
     // Upsert snapshot se veio no body
     if (body.order?.id) {
       const incoming = body.order;
+      const stateBefore = await loadPlatformState();
+      const existingForGate = stateBefore.orders.find((o) => o.id === incoming.id);
+      const paidGate = await assertOrderPaidOnMercadoPago(incoming, {
+        existing: existingForGate,
+        knownOrders: stateBefore.orders,
+      });
+      if (!paidGate.ok) {
+        return Response.json(
+          { ok: false, code: paidGate.code, message: paidGate.message },
+          { status: paidGate.code === 'GATEWAY' ? 503 : 400 }
+        );
+      }
       await mutatePlatformState((state) => {
         const idx = state.orders.findIndex((o) => o.id === incoming.id);
         const stamp = new Date().toISOString();
@@ -119,6 +132,14 @@ export async function POST(request: Request) {
     }
 
     if (!isService && sessionUserId) {
+      const sessionUser = state.users.find((u) => u.id === sessionUserId);
+      let isStaff = false;
+      try {
+        const { applyCeoBootstrap, isStaffRole } = await import('@/services/platformRoles');
+        isStaff = !!(sessionUser && isStaffRole(applyCeoBootstrap(sessionUser).platformRole));
+      } catch {
+        isStaff = false;
+      }
       const ownsShop = state.shops.some(
         (s) => s.businessId === order.businessId && s.ownerUserId === sessionUserId
       );
@@ -129,7 +150,7 @@ export async function POST(request: Request) {
       const isAssignedDriver =
         !!assignedDriverUserId && assignedDriverUserId === sessionUserId;
 
-      if ((phase === 'paid' || phase === 'cash-fee') && !isCustomer && !ownsShop) {
+      if ((phase === 'paid' || phase === 'cash-fee') && !isCustomer && !ownsShop && !isStaff) {
         return Response.json(
           { ok: false, code: 'AUTH', message: 'Sem permissão para creditar este pedido.' },
           { status: 403 }
@@ -198,6 +219,17 @@ export async function POST(request: Request) {
           { status: 400 }
         );
       }
+      // Reconsulta o MP mesmo se o pedido já estiver marcado pago no servidor.
+      const paidGate = await assertOrderPaidOnMercadoPago(order, {
+        existing: null,
+        knownOrders: state.orders,
+      });
+      if (!paidGate.ok) {
+        return Response.json(
+          { ok: false, code: paidGate.code, message: paidGate.message },
+          { status: paidGate.code === 'GATEWAY' ? 503 : 400 }
+        );
+      }
       if (
         !shouldCreditMerchantLedger({
           mode: order.settlementMode,
@@ -235,12 +267,13 @@ export async function POST(request: Request) {
     }
 
     if (phase === 'delivered') {
-      if (order.status !== 'entregue') {
+      if (order.status !== 'entregue' || !order.deliveryVerifiedAt) {
         return Response.json(
           {
             ok: false,
             code: 'NOT_DELIVERED',
-            message: 'Pedido precisa estar entregue para creditar o frete.',
+            message:
+              'Pedido precisa estar entregue com código do cliente confirmado para creditar o frete.',
           },
           { status: 400 }
         );

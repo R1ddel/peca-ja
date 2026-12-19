@@ -31,13 +31,17 @@ type Props = {
 };
 
 export function CustomerAuthForm({ initialMode = 'login' }: Props) {
-  const { returnTo } = useLocalSearchParams<{ returnTo?: string }>();
+  const { returnTo, email: emailParam } = useLocalSearchParams<{
+    returnTo?: string;
+    email?: string;
+  }>();
   const { login, register, requestPasswordReset, resetPassword } = useAuth();
   const returnPath = sanitizeAuthReturnTo(returnTo);
+  const needsCloud = returnPath === '/checkout';
   const returnHint = useMemo(() => {
     if (!returnPath) return null;
     if (returnPath === '/checkout') {
-      return 'Depois de entrar você volta ao checkout com o carrinho salvo.';
+      return 'Depois de entrar você volta ao checkout.';
     }
     return 'Depois de entrar você volta para onde estava.';
   }, [returnPath]);
@@ -59,30 +63,40 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
 
   useEffect(() => {
     void (async () => {
+      const fromQuery =
+        typeof emailParam === 'string' && emailParam.includes('@')
+          ? normalizeEmail(emailParam)
+          : '';
       if (initialMode === 'register') {
         await clearSavedLogin('customer');
-        setEmail('');
+        setEmail(fromQuery);
         setPassword('');
         setSaveCredentials(false);
       } else if (initialMode === 'login') {
-        const saved = await getSavedLogin('customer');
-        if (saved?.email) {
-          setEmail(saved.email);
+        if (fromQuery) {
+          setEmail(fromQuery);
           setSaveCredentials(true);
+        } else {
+          const saved = await getSavedLogin('customer');
+          if (saved?.email) {
+            setEmail(saved.email);
+            setPassword(saved.password || '');
+            setSaveCredentials(true);
+          } else {
+            setPassword('');
+          }
         }
-        setPassword('');
       }
       const h = await platformHealth();
       setApiOnline(h.online);
     })();
-  }, [initialMode]);
+  }, [initialMode, emailParam]);
 
   const switchMode = useCallback((next: AuthMode) => {
     setMode(next);
     setError('');
     setInfo('');
     setRecoverStep('email');
-    setShownCode('');
     setResetCode('');
     setPassword('');
     setConfirmPassword('');
@@ -97,12 +111,12 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
     }
   }, []);
 
-  async function persistEmail(em: string) {
+  async function persistEmail(em: string, pwd?: string) {
     if (mode !== 'login') {
       await clearSavedLogin('customer');
       return;
     }
-    if (saveCredentials) await saveLogin('customer', em);
+    if (saveCredentials) await saveLogin('customer', em, pwd ?? password);
     else await clearSavedLogin('customer');
   }
 
@@ -115,10 +129,15 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
     setLoading(true);
     setError('');
     setInfo('');
-    const result = await login(em, password);
+    const requireCloud = needsCloud || apiOnline === true;
+    const result = await login(em, password, { requireCloud });
     setLoading(false);
     if (!result.success) {
       setError(result.error ?? 'Não foi possível entrar.');
+      return;
+    }
+    if (requireCloud && result.cloud === false) {
+      setError('Login ficou só neste aparelho. Pix precisa da nuvem — tente de novo ou recupere a senha.');
       return;
     }
     await persistEmail(em);
@@ -142,16 +161,24 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
     setLoading(true);
     setError('');
     setInfo('');
-    const result = await register({
-      name: name.trim(),
-      email: em,
-      phone: phone.trim(),
-      password,
-      address: address.trim(),
-    });
+    const requireCloud = needsCloud || apiOnline === true;
+    const result = await register(
+      {
+        name: name.trim(),
+        email: em,
+        phone: phone.trim(),
+        password,
+        address: address.trim(),
+      },
+      { requireCloud }
+    );
     setLoading(false);
     if (!result.success) {
       setError(result.error ?? 'Não foi possível criar a conta.');
+      return;
+    }
+    if (requireCloud && result.cloud === false) {
+      setError('Conta criada só neste aparelho. Pix precisa da nuvem — tente cadastrar de novo.');
       return;
     }
     await persistEmail(em);
@@ -225,7 +252,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
               <PecaJaLogo size="md" showName={false} />
             </View>
             <Text style={styles.brand}>Peça Já</Text>
-            <Text style={styles.heroSub}>Sua conta na cidade — nuvem + este celular</Text>
+            <Text style={styles.heroSub}>Entre para pedir e acompanhar</Text>
           </LinearGradient>
 
           <View style={styles.card}>
@@ -273,10 +300,10 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
               />
               <Text style={styles.statusText}>
                 {apiOnline === true
-                  ? 'Nuvem online — login e recuperação na conta real'
+                  ? 'Online'
                   : apiOnline === false
-                    ? 'Nuvem offline — dá para entrar se a conta já estiver neste celular'
-                    : 'Checando nuvem…'}
+                    ? 'Offline'
+                    : 'Conectando…'}
               </Text>
             </View>
 
@@ -302,10 +329,8 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
 
             {mode === 'login' ? (
               <>
-                <Text style={styles.title}>Bem-vindo de volta</Text>
-                <Text style={styles.subtitle}>
-                  Use o mesmo e-mail da conta. Se a senha falhar, vá em Recuperar — geramos um código na hora.
-                </Text>
+                <Text style={styles.title}>Entrar</Text>
+                <Text style={styles.subtitle}>E-mail e senha da sua conta.</Text>
                 <Input
                   label="E-mail"
                   placeholder="seu@email.com"
@@ -438,7 +463,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
                     <TouchableOpacity
                       onPress={() => {
                         setRecoverStep('email');
-                        setShownCode('');
+                        setResetCode('');
                         setInfo('');
                         setError('');
                       }}
@@ -461,9 +486,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
                         setError('');
                         switchMode('register');
                         setEmail(keep);
-                        setInfo(
-                          'Crie a conta com este e-mail. Depois o login usa a nuvem em qualquer celular.'
-                        );
+                        setInfo('Crie a conta com este e-mail.');
                       }}
                       style={styles.linkBtn}
                     >
@@ -477,9 +500,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
             {mode === 'register' ? (
               <>
                 <Text style={styles.title}>Criar conta</Text>
-                <Text style={styles.subtitle}>
-                  A conta é gravada na nuvem. Depois você entra neste e em qualquer celular com o mesmo e-mail.
-                </Text>
+                <Text style={styles.subtitle}>Preencha os dados para criar sua conta.</Text>
                 <Input
                   label="Nome"
                   placeholder="Como quer ser chamado"

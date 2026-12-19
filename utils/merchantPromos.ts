@@ -26,8 +26,14 @@ export type MerchantPromo = {
   active: boolean;
   startsAt: string | null;
   endsAt: string | null;
+  /** Teto global da loja (todos os clientes). null = ilimitado. */
   maxRedemptions: number | null;
   redemptionCount: number;
+  /**
+   * Quantas vezes cada cliente pode usar este cupom.
+   * null/undefined em promos antigas = 1 (comportamento legado).
+   */
+  maxPerCustomer: number | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -45,14 +51,46 @@ export type MerchantPromoInput = {
   startsAt?: string | null;
   endsAt?: string | null;
   maxRedemptions?: number | null;
+  maxPerCustomer?: number | null;
 };
+
+function normalizePromo(raw: Partial<MerchantPromo> & { id?: string }): MerchantPromo | null {
+  if (!raw || typeof raw !== 'object' || !raw.id || !raw.businessId) return null;
+  const maxPer =
+    raw.maxPerCustomer == null
+      ? 1
+      : Math.max(1, Math.floor(Number(raw.maxPerCustomer) || 1));
+  return {
+    id: String(raw.id),
+    businessId: String(raw.businessId),
+    applicationId: String(raw.applicationId || ''),
+    title: String(raw.title || 'Promoção'),
+    type: (raw.type as MerchantPromoType) || 'fixed',
+    value: Number(raw.value) || 0,
+    maxDiscount: raw.maxDiscount,
+    minSubtotal: Math.max(0, Number(raw.minSubtotal) || 0),
+    code: raw.code ? normalizePromoCode(String(raw.code)) : null,
+    active: !!raw.active,
+    startsAt: raw.startsAt ?? null,
+    endsAt: raw.endsAt ?? null,
+    maxRedemptions:
+      raw.maxRedemptions == null ? null : Math.max(0, Math.floor(Number(raw.maxRedemptions))),
+    redemptionCount: Math.max(0, Math.floor(Number(raw.redemptionCount) || 0)),
+    maxPerCustomer: maxPer,
+    createdAt: String(raw.createdAt || new Date().toISOString()),
+    updatedAt: String(raw.updatedAt || new Date().toISOString()),
+  };
+}
 
 async function loadAll(): Promise<MerchantPromo[]> {
   try {
     const raw = await AsyncStorage.getItem(KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((row) => normalizePromo(row as Partial<MerchantPromo>))
+      .filter((p): p is MerchantPromo => !!p);
   } catch {
     return [];
   }
@@ -100,11 +138,53 @@ function isWithinWindow(p: MerchantPromo, now = Date.now()): boolean {
   return true;
 }
 
+/** Cota por cliente: legado sem campo = 1 uso. */
+export function resolveMaxPerCustomer(p: Pick<MerchantPromo, 'maxPerCustomer'>): number {
+  if (p.maxPerCustomer == null) return 1;
+  return Math.max(1, Math.floor(p.maxPerCustomer));
+}
+
+export type PromoUnavailability =
+  | 'inactive'
+  | 'not_started'
+  | 'expired'
+  | 'store_limit';
+
+/** Por que a loja não libera mais o cupom (null = ainda liberável no global). */
+export function getPromoUnavailability(
+  p: MerchantPromo,
+  now = Date.now()
+): PromoUnavailability | null {
+  if (!p.active) return 'inactive';
+  if (p.startsAt) {
+    const t = Date.parse(p.startsAt);
+    if (Number.isFinite(t) && now < t) return 'not_started';
+  }
+  if (p.endsAt) {
+    const t = Date.parse(p.endsAt);
+    if (Number.isFinite(t) && now > t) return 'expired';
+  }
+  if (p.maxRedemptions != null && p.redemptionCount >= p.maxRedemptions) {
+    return 'store_limit';
+  }
+  return null;
+}
+
+export function promoUnavailabilityMessage(reason: PromoUnavailability): string {
+  switch (reason) {
+    case 'inactive':
+      return 'A loja desativou este cupom. Ele não está mais disponível.';
+    case 'not_started':
+      return 'Este cupom ainda não começou. A loja ainda não o disponibilizou.';
+    case 'expired':
+      return 'Este cupom expirou. A loja não disponibiliza mais este código.';
+    case 'store_limit':
+      return 'A loja atingiu o limite de usos deste cupom. Ele não está mais disponível.';
+  }
+}
+
 export function isPromoRedeemable(p: MerchantPromo, now = Date.now()): boolean {
-  if (!p.active) return false;
-  if (!isWithinWindow(p, now)) return false;
-  if (p.maxRedemptions != null && p.redemptionCount >= p.maxRedemptions) return false;
-  return true;
+  return getPromoUnavailability(p, now) == null;
 }
 
 /** Cupons ativos de qualquer loja — visíveis para todos os clientes. */
@@ -171,6 +251,10 @@ export async function upsertPromo(
       startsAt: input.startsAt ?? null,
       endsAt: input.endsAt ?? null,
       maxRedemptions: input.maxRedemptions ?? null,
+      maxPerCustomer:
+        input.maxPerCustomer === undefined
+          ? (prev.maxPerCustomer ?? 1)
+          : input.maxPerCustomer,
       updatedAt: now,
     };
     list[idx] = next;
@@ -192,6 +276,8 @@ export async function upsertPromo(
     startsAt: input.startsAt ?? null,
     endsAt: input.endsAt ?? null,
     maxRedemptions: input.maxRedemptions ?? null,
+    maxPerCustomer:
+      input.maxPerCustomer == null ? 1 : Math.max(1, Math.floor(input.maxPerCustomer)),
     redemptionCount: 0,
     createdAt: now,
     updatedAt: now,
@@ -272,17 +358,31 @@ export function pickAutoPromo(
   return best;
 }
 
-export function findMerchantCoupon(
+/**
+ * Localiza o cupom da loja pelo código (mesmo se já esgotado/expirado).
+ */
+export function lookupMerchantCoupon(
   promos: MerchantPromo[],
-  code: string
+  code: string,
+  businessId: string
 ): MerchantPromo | null {
   const normalized = normalizePromoCode(code);
-  if (!normalized) return null;
+  const shopId = String(businessId || '').trim();
+  if (!normalized || !shopId) return null;
   return (
-    promos.find(
-      (p) =>
-        isPromoRedeemable(p) &&
-        p.code === normalized
-    ) ?? null
+    promos.find((p) => p.businessId === shopId && p.code === normalized) ?? null
   );
+}
+
+/**
+ * Cupom da loja ainda resgatável: exige `businessId` (nunca global / outra loja).
+ */
+export function findMerchantCoupon(
+  promos: MerchantPromo[],
+  code: string,
+  businessId: string
+): MerchantPromo | null {
+  const hit = lookupMerchantCoupon(promos, code, businessId);
+  if (!hit || !isPromoRedeemable(hit)) return null;
+  return hit;
 }

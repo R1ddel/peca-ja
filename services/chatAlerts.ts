@@ -4,6 +4,7 @@
 import { Platform, Vibration } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import { notifyOrderUpdate } from '@/services/permissions';
+import { isOrderChatLive } from '@/services/orderChat';
 
 async function ensureNotifPermission(): Promise<boolean> {
   try {
@@ -29,13 +30,16 @@ function vibrateChat() {
   }
 }
 
-/** Nova mensagem no chat do pedido — qualquer lado. */
+/** Nova mensagem no chat do pedido — qualquer lado (só no ciclo ativo). */
 export async function alertIncomingChat(opts: {
   title: string;
   preview: string;
   orderId: string;
   peer?: string;
+  /** Se informado e pedido já finalizado, não notifica. */
+  orderStatus?: string;
 }): Promise<void> {
+  if (opts.orderStatus && !isOrderChatLive(opts.orderStatus)) return;
   vibrateChat();
   if (!(await ensureNotifPermission())) return;
   await notifyOrderUpdate({

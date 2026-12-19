@@ -23,7 +23,9 @@ import {
   ChatPeer,
   chatFingerprint,
   ensureWelcomeMessages,
+  isOrderChatLive,
   loadChat,
+  orderHasAssignedDriver,
   markMerchantThreadRead,
   resolveChatPeer,
   sendMerchantMessage,
@@ -108,6 +110,12 @@ export default function MerchantOrderChatScreen() {
       return;
     }
     setLoading(true);
+    if (peer === 'driver' && !orderHasAssignedDriver(order)) {
+      const list = await loadChat(orderId, peer);
+      applyList(list);
+      setLoading(false);
+      return;
+    }
     const list = await ensureWelcomeMessages({
       orderId,
       peer,
@@ -141,15 +149,24 @@ export default function MerchantOrderChatScreen() {
     return () => clearInterval(t);
   }, [orderId, peer, applyList]);
 
+  const driverAssigned = !!order && orderHasAssignedDriver(order);
+  const chatLive =
+    !!order && isOrderChatLive(order.status) && (peer !== 'driver' || driverAssigned);
+
   async function handleSend(raw?: string) {
-    if (!orderId || !order || sending) return;
+    if (!orderId || !order || sending || !chatLive) return;
     const body = (raw ?? text).trim();
     if (!body) return;
 
     setSending(true);
     if (!raw) setText('');
     try {
-      const next = await sendMerchantMessage({ orderId, peer, text: body });
+      const next = await sendMerchantMessage({
+        orderId,
+        peer,
+        text: body,
+        orderStatus: order.status,
+      });
       applyList(next);
       if (raw) setText('');
     } finally {
@@ -247,8 +264,8 @@ export default function MerchantOrderChatScreen() {
           />
         )}
 
-        <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 10) }]}>
-          {order.status !== 'cancelado' ? (
+        {chatLive ? (
+          <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 10) }]}>
             <View style={styles.chips}>
               {(isDriver ? QUICK_DRIVER : QUICK_CUSTOMER).map((chip) => (
                 <TouchableOpacity
@@ -262,30 +279,38 @@ export default function MerchantOrderChatScreen() {
                 </TouchableOpacity>
               ))}
             </View>
-          ) : null}
-          <View style={styles.composerRow}>
-            <TextInput
-              style={styles.input}
-              value={text}
-              onChangeText={setText}
-              placeholder={
-                isDriver ? 'Escreva no chat da entrega...' : 'Escreva para o cliente...'
-              }
-              placeholderTextColor={theme.colors.textMuted}
-              multiline
-              maxLength={500}
-              editable={!sending && order.status !== 'cancelado'}
-            />
-            <TouchableOpacity
-              style={[styles.sendBtn, (!text.trim() || sending) && styles.sendBtnDisabled]}
-              onPress={() => void handleSend()}
-              disabled={!text.trim() || sending || order.status === 'cancelado'}
-              activeOpacity={0.85}
-            >
-              <Ionicons name="send" size={18} color="#fff" />
-            </TouchableOpacity>
+            <View style={styles.composerRow}>
+              <TextInput
+                style={styles.input}
+                value={text}
+                onChangeText={setText}
+                placeholder={
+                  isDriver ? 'Escreva no chat da entrega...' : 'Escreva para o cliente...'
+                }
+                placeholderTextColor={theme.colors.textMuted}
+                multiline
+                maxLength={500}
+                editable={!sending}
+              />
+              <TouchableOpacity
+                style={[styles.sendBtn, (!text.trim() || sending) && styles.sendBtnDisabled]}
+                onPress={() => void handleSend()}
+                disabled={!text.trim() || sending}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="send" size={18} color="#fff" />
+              </TouchableOpacity>
+            </View>
           </View>
-        </View>
+        ) : (
+          <View style={[styles.composerClosed, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+            <Text style={styles.composerClosedText}>
+              {peer === 'driver' && !driverAssigned
+                ? 'Chat do motoboy fechado · nenhum entregador neste pedido.'
+                : 'Pedido finalizado · chat encerrado. Histórico salvo para consulta.'}
+            </Text>
+          </View>
+        )}
       </KeyboardAvoid>
     </MobileShell>
   );
@@ -324,6 +349,18 @@ const styles = StyleSheet.create({
     color: theme.colors.primary,
     fontWeight: theme.fontWeight.semibold,
     marginTop: 4,
+  },
+  composerClosed: {
+    paddingHorizontal: theme.spacing.md,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.borderLight,
+    backgroundColor: theme.colors.surface,
+  },
+  composerClosedText: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.textMuted,
+    textAlign: 'center',
   },
   loading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   list: { padding: theme.spacing.md, paddingBottom: theme.spacing.lg, gap: 8 },

@@ -16,7 +16,7 @@ import { merchantOrderLabel } from '@/utils/merchantOrderNumber';
 import { formatPrice } from '@/data/businesses';
 import { theme } from '@/constants/theme';
 
-const KITCHEN = new Set(['confirmado', 'preparando']);
+const KITCHEN = new Set(['pendente', 'confirmado', 'preparando']);
 
 type BannerState = {
   orderId: string;
@@ -71,7 +71,10 @@ export function MerchantNewOrderWatcher() {
     if (!businessId || !readyRef.current) return;
 
     const kitchen = orders.filter(
-      (o) => o.businessId === businessId && KITCHEN.has(o.status)
+      (o) =>
+        o.businessId === businessId &&
+        KITCHEN.has(o.status) &&
+        (o.status !== 'pendente' || !!o.paymentConfirmed)
     );
 
     // Primeira passagem: memoriza a fila atual sem alertar

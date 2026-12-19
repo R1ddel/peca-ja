@@ -3,7 +3,8 @@ builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-healthcheckPath = "/health"
+# /ready exige Postgres; /live só processo. Preferimos /ready para não receber tráfego sem DB.
+healthcheckPath = "/ready"
 healthcheckTimeout = 100
 restartPolicyType = "ALWAYS"
 restartPolicyMaxRetries = 10

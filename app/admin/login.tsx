@@ -102,8 +102,13 @@ export default function AdminLoginScreen() {
     return h;
   }, []);
 
+  // Boot 1x no mount. NÃO depende de user/updateProfile — senão o updateProfile
+  // muda a identidade do callback, cancela o boot e trava em "Abrindo HQ…".
   useEffect(() => {
     let cancelled = false;
+    const failSafe = setTimeout(() => {
+      if (!cancelled) setBooting(false);
+    }, 20000);
     (async () => {
       try {
         const [savedEmail, savedRemember] = await Promise.all([
@@ -122,9 +127,14 @@ export default function AdminLoginScreen() {
         const token = await getPlatformToken();
         if (token && h.online) {
           const me = await platformMe(token);
+          if (cancelled) return;
           const u = me ? asPlatformUser(me) : null;
           if (u && isStaffRole(u.platformRole)) {
-            await updateProfile({ platformRole: u.platformRole });
+            try {
+              await updateProfile({ platformRole: u.platformRole });
+            } catch {
+              /* papel local já basta pra entrar */
+            }
             if (!cancelled) router.replace('/admin/overview' as any);
             return;
           }
@@ -135,11 +145,9 @@ export default function AdminLoginScreen() {
               text: 'Você já está logado. Ative o HQ com o SUPPORT_PIN.',
             });
           }
-        } else if (cloudAuth && user && isStaffRole(user.platformRole) && h.online) {
-          if (!cancelled) router.replace('/admin/overview' as any);
-          return;
         }
       } finally {
+        clearTimeout(failSafe);
         if (!cancelled) setBooting(false);
       }
     })();
@@ -148,9 +156,11 @@ export default function AdminLoginScreen() {
     }, 30000);
     return () => {
       cancelled = true;
+      clearTimeout(failSafe);
       clearInterval(id);
     };
-  }, [checkApi, cloudAuth, updateProfile, user]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- boot único
+  }, [checkApi]);
 
   async function onLogin() {
     setBusy(true);

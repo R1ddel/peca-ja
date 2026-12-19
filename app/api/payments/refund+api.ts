@@ -3,9 +3,15 @@
  * Exige sessão (cliente do pedido ou dono da loja) + paymentId vinculado ao pedido.
  * POST { paymentId, orderId, amount?, reason?, token? }
  */
-import { isMercadoPagoConfigured, refundMercadoPagoPayment } from '@/services/mercadopagoServer';
+import {
+  isMercadoPagoConfigured,
+  looksLikeMpOrderId,
+  refundMercadoPagoOrder,
+  refundMercadoPagoPayment,
+} from '@/services/mercadopagoServer';
 import { loadPlatformState } from '@/services/platformStore';
 import { reverseLedgerCreditsForOrder } from '@/services/orderLedgerServer';
+import { hasPermission } from '@/services/platformRoles';
 
 type Body = {
   paymentId?: string;
@@ -84,7 +90,10 @@ export async function POST(request: Request) {
         (s) => s.businessId === order.businessId && s.ownerUserId === session.userId
       );
       const isCustomer = order.userId === session.userId;
-      if (!isCustomer && !ownsShop) {
+      const sessionUser = state.users.find((u) => u.id === session.userId);
+      const isFinanceStaff =
+        !!sessionUser && hasPermission(sessionUser.platformRole as any, 'financial');
+      if (!isCustomer && !ownsShop && !isFinanceStaff) {
         return Response.json(
           { ok: false, code: 'AUTH', message: 'Sem permissão para estornar este pedido.' },
           { status: 403 }
@@ -101,6 +110,23 @@ export async function POST(request: Request) {
           { status: 403 }
         );
       }
+    }
+
+    // Trava anti-duplicidade: pedido já estornado (ou em processamento) não estorna de novo.
+    const already = state.orders.find((o) => o.id === orderId);
+    if (
+      already &&
+      (already.refundStatus === 'confirmed' || already.refundStatus === 'processing')
+    ) {
+      return Response.json(
+        {
+          ok: false,
+          code: 'ALREADY_REFUNDED',
+          message: 'Este pedido já foi estornado (ou está em processamento).',
+          refundStatus: already.refundStatus,
+        },
+        { status: 409 }
+      );
     }
 
     // Não estorna mocks / ids locais
@@ -126,18 +152,24 @@ export async function POST(request: Request) {
       );
     }
 
-    const result = await refundMercadoPagoPayment({
-      paymentId,
-      amount: body.amount != null ? Number(body.amount) : undefined,
-      reason: body.reason,
-    });
+    const result = looksLikeMpOrderId(paymentId)
+      ? await refundMercadoPagoOrder({
+          orderId: paymentId,
+          amount: body.amount != null ? Number(body.amount) : undefined,
+          reason: body.reason,
+        })
+      : await refundMercadoPagoPayment({
+          paymentId,
+          amount: body.amount != null ? Number(body.amount) : undefined,
+          reason: body.reason,
+        });
 
     const order = state.orders.find((o) => o.id === orderId);
     const reversed = await reverseLedgerCreditsForOrder(orderId);
 
     const gatewayStatus = String(result.status || '').toLowerCase();
     const refundStatus =
-      ['approved', 'accredited', 'refunded'].includes(gatewayStatus)
+      ['approved', 'accredited', 'refunded', 'processed'].includes(gatewayStatus)
         ? 'confirmed'
         : ['rejected', 'cancelled', 'canceled', 'failed'].includes(gatewayStatus)
           ? 'failed'

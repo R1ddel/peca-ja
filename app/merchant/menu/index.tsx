@@ -8,6 +8,7 @@ import {
   Image,
   Alert,
   Switch,
+  InteractionManager,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -20,10 +21,16 @@ import { resolveOperatorMerchantContext } from '@/utils/merchantStores';
 import {
   MerchantShop,
   getShopByApplicationId,
+  peekActiveMerchantShop,
+  peekMerchantShopByApplicationId,
   removeMenuItem,
   upsertMenuItem,
+  warmMerchantShopCache,
 } from '@/utils/merchantShop';
-import { removeSeededMerchantContent } from '@/utils/seedPizzaMerchant';
+import {
+  isSeededMenuItem,
+  removeSeededMerchantContent,
+} from '@/utils/seedPizzaMerchant';
 import {
   PLATFORM_FEE_MERCHANT_NOTICE_FOOTER,
 } from '@/constants/pricing';
@@ -33,24 +40,52 @@ import { MenuItem } from '@/types';
 
 export default function MerchantMenuScreen() {
   const { user } = useAuth();
-  const [appId, setAppId] = useState<string | null>(null);
-  const [shop, setShop] = useState<MerchantShop | null>(null);
+  const seeded = peekActiveMerchantShop();
+  const [appId, setAppId] = useState<string | null>(() => seeded?.applicationId ?? null);
+  const [shop, setShop] = useState<MerchantShop | null>(() => seeded);
+
+  const applyCachedShop = useCallback((applicationId?: string | null) => {
+    const hit = applicationId
+      ? peekMerchantShopByApplicationId(applicationId)
+      : peekActiveMerchantShop();
+    if (!hit) return;
+    setAppId(hit.applicationId);
+    setShop(hit);
+  }, []);
+
   const refresh = useCallback(async () => {
+    // 1) Cache síncrono — cardápio da loja ativa na 1ª paint (qualquer businessId).
+    applyCachedShop(appId);
+
     const { app, shop: foundShop } = await resolveOperatorMerchantContext(user?.email);
-    if (!app) {
-      setAppId(null);
-      setShop(null);
-      return;
-    }
+    if (!app) return;
     setAppId(app.id);
-    const cleaned = await removeSeededMerchantContent(app.id);
-    setShop(cleaned ?? foundShop ?? (await getShopByApplicationId(app.id)));
-  }, [user?.email]);
+
+    // 2) Storage local (já quente pelo layout) — sem esperar nuvem.
+    await warmMerchantShopCache(foundShop?.businessId);
+    const local =
+      peekMerchantShopByApplicationId(app.id) ??
+      foundShop ??
+      (await getShopByApplicationId(app.id));
+    if (local) setShop(local);
+
+    // 3) Limpeza de seed + I/O pesado depois da paint (não some itens reais).
+    await new Promise<void>((resolve) => {
+      InteractionManager.runAfterInteractions(() => resolve());
+    });
+
+    const hasSeed = (local?.menu || []).some(isSeededMenuItem);
+    if (hasSeed) {
+      const cleaned = await removeSeededMerchantContent(app.id);
+      if (cleaned) setShop(cleaned);
+    }
+  }, [user?.email, appId, applyCachedShop]);
 
   useFocusEffect(
     useCallback(() => {
+      applyCachedShop();
       void refresh();
-    }, [refresh])
+    }, [refresh, applyCachedShop])
   );
 
   async function toggleAvailable(item: MenuItem, value: boolean) {
@@ -201,15 +236,7 @@ export default function MerchantMenuScreen() {
           );
         }}
         ListFooterComponent={
-          shop?.menu?.length ? (
-            <View style={styles.feeFooter}>
-              <Ionicons name="information-circle-outline" size={16} color={theme.colors.textMuted} />
-              <Text style={styles.feeFooterText}>{PLATFORM_FEE_MERCHANT_NOTICE_FOOTER}</Text>
-              <Text style={styles.feeFooterTerms}>
-                Detalhes no termo de compromisso (planos e cadastro).
-              </Text>
-            </View>
-          ) : null
+          <Text style={styles.feeNote}>{PLATFORM_FEE_MERCHANT_NOTICE_FOOTER}</Text>
         }
       />
     </MobileShell>
@@ -219,107 +246,83 @@ export default function MerchantMenuScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: theme.colors.background },
   hero: {
-    marginHorizontal: theme.spacing.md,
-    borderRadius: 22,
-    padding: theme.spacing.md,
-    marginBottom: 8,
+    paddingHorizontal: 20,
+    paddingTop: 8,
+    paddingBottom: 20,
+    gap: 8,
   },
   heroTitle: {
-    fontSize: 22,
+    fontSize: theme.fontSize.xl,
     fontWeight: theme.fontWeight.extrabold,
     color: theme.colors.text,
-    letterSpacing: -0.4,
   },
-  heroSub: { marginTop: 4, color: theme.colors.textSecondary, fontSize: 13 },
-  heroActions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 10,
+  heroSub: { fontSize: theme.fontSize.sm, color: theme.colors.textSecondary },
+  heroActions: { marginTop: 8 },
+  list: { padding: 16, paddingBottom: 40, gap: 12 },
+  empty: {
+    alignItems: 'center',
+    paddingVertical: 48,
+    paddingHorizontal: 24,
+    gap: 10,
   },
-  list: { padding: theme.spacing.md, paddingTop: 4, paddingBottom: 40 },
-  empty: { alignItems: 'center', paddingTop: 40, gap: 8 },
-  emptyTitle: { fontWeight: theme.fontWeight.bold, fontSize: 17, color: theme.colors.text },
+  emptyTitle: {
+    fontSize: theme.fontSize.lg,
+    fontWeight: theme.fontWeight.bold,
+    color: theme.colors.text,
+  },
   emptyText: {
+    fontSize: theme.fontSize.sm,
     color: theme.colors.textMuted,
     textAlign: 'center',
-    paddingHorizontal: 24,
-    lineHeight: 19,
-  },
-  feeFooter: {
-    flexDirection: 'column',
-    gap: 4,
-    marginTop: 8,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: theme.colors.borderLight,
-  },
-  feeFooterText: {
-    fontSize: 11,
-    color: theme.colors.textMuted,
-    lineHeight: 16,
-  },
-  feeFooterTerms: {
-    fontSize: 10,
-    color: theme.colors.textMuted,
-    fontStyle: 'italic',
+    lineHeight: 20,
   },
   card: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+    gap: 12,
     backgroundColor: theme.colors.surface,
-    borderRadius: 18,
+    borderRadius: theme.radius.lg,
     padding: 12,
-    marginBottom: 10,
     borderWidth: 1,
-    borderColor: theme.colors.borderLight,
+    borderColor: theme.colors.border,
+    ...theme.shadow.soft,
   },
   cardOff: { opacity: 0.72 },
-  thumb: { width: 72, height: 72, borderRadius: 14, backgroundColor: theme.colors.borderLight },
-  name: { fontWeight: theme.fontWeight.bold, color: theme.colors.text, fontSize: 15 },
-  price: {
-    color: theme.colors.primary,
+  thumb: { width: 72, height: 72, borderRadius: theme.radius.md, backgroundColor: '#eee' },
+  name: {
+    fontSize: theme.fontSize.md,
     fontWeight: theme.fontWeight.bold,
-    marginTop: 2,
+    color: theme.colors.text,
   },
-  promoPrice: {
-    color: theme.colors.primary,
-    fontWeight: theme.fontWeight.bold,
-  },
+  price: { marginTop: 2, fontSize: theme.fontSize.sm, color: theme.colors.text },
+  promoPrice: { color: theme.colors.primary, fontWeight: theme.fontWeight.bold },
   oldPrice: {
     color: theme.colors.textMuted,
-    fontWeight: theme.fontWeight.regular,
     textDecorationLine: 'line-through',
-    fontSize: 12,
+    fontSize: theme.fontSize.xs,
   },
   tags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 },
   cat: { fontSize: 11, color: theme.colors.textMuted },
   pop: {
-    backgroundColor: theme.colors.accentSoft,
-    paddingHorizontal: 8,
+    backgroundColor: theme.colors.primaryMuted,
+    paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: theme.radius.full,
+    borderRadius: 6,
   },
-  popText: { fontSize: 10, color: '#B45309', fontWeight: theme.fontWeight.bold },
+  popText: { fontSize: 10, color: theme.colors.primary, fontWeight: theme.fontWeight.bold },
   conv: {
-    backgroundColor: 'rgba(20,184,166,0.18)',
-    paddingHorizontal: 8,
+    backgroundColor: 'rgba(20,184,166,0.15)',
+    paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: theme.radius.full,
+    borderRadius: 6,
   },
-  convText: {
-    fontSize: 10,
-    color: '#0F766E',
-    fontWeight: theme.fontWeight.bold,
-  },
+  convText: { fontSize: 10, color: '#0F766E', fontWeight: theme.fontWeight.bold },
   pause: {
-    backgroundColor: theme.colors.errorLight,
-    paddingHorizontal: 8,
+    backgroundColor: '#FEE2E2',
+    paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: theme.radius.full,
+    borderRadius: 6,
   },
-  pauseText: { fontSize: 10, color: theme.colors.error, fontWeight: theme.fontWeight.bold },
+  pauseText: { fontSize: 10, color: '#B91C1C', fontWeight: theme.fontWeight.bold },
   switchRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -328,4 +331,11 @@ const styles = StyleSheet.create({
   },
   switchLabel: { fontSize: 12, color: theme.colors.textSecondary },
   iconBtn: { padding: 8 },
+  feeNote: {
+    marginTop: 16,
+    fontSize: 11,
+    color: theme.colors.textMuted,
+    lineHeight: 16,
+    textAlign: 'center',
+  },
 });

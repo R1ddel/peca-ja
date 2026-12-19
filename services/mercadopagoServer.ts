@@ -58,8 +58,48 @@ export async function mpFetch(
     ...(initHeaders || {}),
   };
 
-  const res = await fetch(url, { ...rest, headers });
-  const text = await res.text();
+  let res: Response | null = null;
+  let text = '';
+  let lastNetErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 18_000);
+      try {
+        res = await fetch(url, { ...rest, headers, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      text = await res.text();
+      // Retry só em falha de infraestrutura MP (não em 4xx de negócio).
+      if (res.status === 502 || res.status === 503 || res.status === 429) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 320 * (attempt + 1)));
+          continue;
+        }
+      }
+      break;
+    } catch (err) {
+      lastNetErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 320 * (attempt + 1)));
+        continue;
+      }
+      const net: any = new Error(
+        err instanceof Error ? err.message : 'Falha de rede com Mercado Pago'
+      );
+      net.code = 'MP_NETWORK';
+      net.cause = err;
+      throw net;
+    }
+  }
+  if (!res) {
+    const net: any = new Error(
+      lastNetErr instanceof Error ? lastNetErr.message : 'Falha de rede com Mercado Pago'
+    );
+    net.code = 'MP_NETWORK';
+    throw net;
+  }
   let body: any = null;
   try {
     body = text ? JSON.parse(text) : null;
@@ -68,8 +108,25 @@ export async function mpFetch(
   }
 
   if (!res.ok) {
+    const details = Array.isArray(body?.errors)
+      ? body.errors
+          .map((e: any) => {
+            const d = Array.isArray(e?.details) ? e.details.filter(Boolean).join(', ') : '';
+            return [e?.code, e?.message, d].filter(Boolean).join(': ');
+          })
+          .filter(Boolean)
+          .join(' | ')
+      : '';
+    const cause0 =
+      Array.isArray(body?.cause) && body.cause[0]
+        ? body.cause[0].description || body.cause[0].code
+        : '';
     const err: any = new Error(
-      body?.message || body?.error || `Mercado Pago HTTP ${res.status}`
+      details ||
+        cause0 ||
+        body?.message ||
+        body?.error ||
+        `Mercado Pago HTTP ${res.status}`
     );
     err.status = res.status;
     err.body = body;
@@ -84,21 +141,296 @@ export function mapMpStatusToPix(
 ): 'pending' | 'awaiting_payment' | 'paid' | 'expired' | 'cancelled' | 'failed' {
   switch ((status ?? '').toLowerCase()) {
     case 'approved':
+    case 'processed':
       return 'paid';
     case 'pending':
     case 'in_process':
     case 'authorized':
+    case 'action_required':
+    case 'processing':
       return 'awaiting_payment';
     case 'cancelled':
+    case 'canceled':
       return 'cancelled';
     case 'rejected':
     case 'charged_back':
+    case 'failed':
       return 'failed';
     case 'expired':
       return 'expired';
     default:
       return 'pending';
   }
+}
+
+/**
+ * Orders API (Checkout Transparente novo).
+ * Default ON nesta branch. Desliga com MP_USE_ORDERS_API=0 (volta /v1/payments).
+ * Marketplace split 1:1 (application_fee) ainda não tem equivalente documentado → cai no Payments.
+ */
+export function useOrdersApi(): boolean {
+  const raw = (process.env.MP_USE_ORDERS_API || '1').trim().toLowerCase();
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false;
+  return true;
+}
+
+export function looksLikeMpOrderId(id: string): boolean {
+  return /^ORD/i.test(String(id || '').trim());
+}
+
+export type MpPixChargeResult = {
+  /** ID estável para o app (order id na Orders API; payment id no legado). */
+  id: string;
+  /** ID do pagamento interno da order (PAY…), quando houver. */
+  transactionPaymentId?: string;
+  status: ReturnType<typeof mapMpStatusToPix>;
+  copyPaste: string;
+  qrCodeBase64?: string;
+  amount: number;
+  expiresAt: string;
+  createdAt: string;
+  paidAt?: string;
+  rawStatus: string;
+  api: 'orders' | 'payments';
+  raw: unknown;
+};
+
+function moneyStr(amount: number): string {
+  return Number(amount).toFixed(2);
+}
+
+function firstOrderPayment(order: any): any | null {
+  const list = order?.transactions?.payments;
+  return Array.isArray(list) && list.length ? list[0] : null;
+}
+
+export function extractPixQrFromOrder(order: any): {
+  copyPaste: string;
+  qrCodeBase64?: string;
+} {
+  const pay = firstOrderPayment(order);
+  const method = pay?.payment_method || {};
+  const copyPaste = String(
+    method.qr_code ||
+      pay?.point_of_interaction?.transaction_data?.qr_code ||
+      ''
+  );
+  const qrCodeBase64 =
+    method.qr_code_base64 ||
+    pay?.point_of_interaction?.transaction_data?.qr_code_base64 ||
+    undefined;
+  return {
+    copyPaste,
+    qrCodeBase64: qrCodeBase64 ? String(qrCodeBase64) : undefined,
+  };
+}
+
+export function mapOrderToPixCharge(order: any): MpPixChargeResult {
+  const pay = firstOrderPayment(order);
+  const statusRaw = String(order?.status || pay?.status || '');
+  const status = mapMpStatusToPix(statusRaw);
+  const { copyPaste, qrCodeBase64 } = extractPixQrFromOrder(order);
+  const amount = Number(order?.total_amount ?? pay?.amount ?? 0);
+  const paid =
+    status === 'paid'
+      ? order?.updated_date || order?.date_approved || new Date().toISOString()
+      : undefined;
+  return {
+    id: String(order?.id || ''),
+    transactionPaymentId: pay?.id != null ? String(pay.id) : undefined,
+    status,
+    copyPaste,
+    qrCodeBase64,
+    amount,
+    expiresAt:
+      pay?.date_of_expiration ||
+      order?.expiration_time ||
+      new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    createdAt: order?.created_date || order?.date_created || new Date().toISOString(),
+    paidAt: paid,
+    rawStatus: statusRaw,
+    api: 'orders',
+    raw: order,
+  };
+}
+
+export type CreatePixOrderInput = {
+  amount: number;
+  description: string;
+  externalReference: string;
+  payerEmail: string;
+  payerFirstName: string;
+  idempotencyKey: string;
+  /** Metadata livre (quando a Orders API aceitar; senão fica só no nosso lado). */
+  metadata?: Record<string, unknown>;
+  /** Duração ISO-8601 do Pix (mín. ~30 min). Default P30M. */
+  expirationTime?: string;
+  accessToken?: string;
+};
+
+export type CreateCardOrderInput = {
+  amount: number;
+  description: string;
+  externalReference: string;
+  payerEmail: string;
+  payerFirstName?: string;
+  idempotencyKey: string;
+  /** Token do cartão (MercadoPago.js / card_id+cvv). */
+  cardToken: string;
+  paymentMethodId: string;
+  /** credit_card | debit_card */
+  paymentType: 'credit_card' | 'debit_card';
+  installments?: number;
+  metadata?: Record<string, unknown>;
+  accessToken?: string;
+};
+
+/** POST /v1/orders — cartão (Checkout Transparente / Orders API). */
+export async function createCardOrder(
+  input: CreateCardOrderInput
+): Promise<MpPixChargeResult> {
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount < 0.01) {
+    throw Object.assign(new Error('Valor do cartão inválido.'), { status: 400 });
+  }
+  const amountStr = moneyStr(amount);
+  // Payload estrito (Orders): sem description/metadata — unsupported_properties.
+  const body: Record<string, unknown> = {
+    type: 'online',
+    processing_mode: 'automatic',
+    total_amount: amountStr,
+    external_reference: String(input.externalReference).slice(0, 256),
+    payer: {
+      email: String(input.payerEmail || '').trim().toLowerCase(),
+      ...(input.payerFirstName
+        ? { first_name: String(input.payerFirstName).trim().slice(0, 60) }
+        : {}),
+    },
+    transactions: {
+      payments: [
+        {
+          amount: amountStr,
+          payment_method: {
+            id: String(input.paymentMethodId || 'visa').toLowerCase(),
+            type: input.paymentType,
+            token: input.cardToken,
+            installments: Math.max(1, Number(input.installments) || 1),
+          },
+        },
+      ],
+    },
+  };
+
+  const order = await mpFetch('/v1/orders', {
+    method: 'POST',
+    accessToken: input.accessToken,
+    headers: {
+      'X-Idempotency-Key': input.idempotencyKey,
+    },
+    body: JSON.stringify(body),
+  });
+
+  return mapOrderToPixCharge(order);
+}
+
+/** POST /v1/orders — Pix (Checkout Transparente / Orders API). */
+export async function createPixOrder(
+  input: CreatePixOrderInput
+): Promise<MpPixChargeResult> {
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount < 0.01) {
+    throw Object.assign(new Error('Valor Pix inválido.'), { status: 400 });
+  }
+  const amountStr = moneyStr(amount);
+  // Payload estrito: Orders rejeita description/metadata/etc com unsupported_properties.
+  const payment: Record<string, unknown> = {
+    amount: amountStr,
+    payment_method: {
+      id: 'pix',
+      type: 'bank_transfer',
+    },
+  };
+  const exp = (input.expirationTime || '').trim();
+  // Mínimo documentado: 30 min. Evita PT30M border-line → usa 1h.
+  if (exp) payment.expiration_time = exp;
+  else payment.expiration_time = 'PT1H';
+
+  const body: Record<string, unknown> = {
+    type: 'online',
+    processing_mode: 'automatic',
+    total_amount: amountStr,
+    external_reference: String(input.externalReference).slice(0, 256),
+    payer: {
+      email: String(input.payerEmail || '').trim().toLowerCase(),
+    },
+    transactions: {
+      payments: [payment],
+    },
+  };
+
+  const order = await mpFetch('/v1/orders', {
+    method: 'POST',
+    accessToken: input.accessToken,
+    headers: {
+      'X-Idempotency-Key': input.idempotencyKey,
+    },
+    body: JSON.stringify(body),
+  });
+
+  const charge = mapOrderToPixCharge(order);
+  if (!charge.copyPaste) {
+    throw Object.assign(new Error('Mercado Pago não retornou o QR Code Pix.'), {
+      status: 502,
+      body: order,
+    });
+  }
+  return charge;
+}
+
+export async function getMpOrder(orderId: string, accessToken?: string): Promise<any> {
+  return mpFetch(`/v1/orders/${encodeURIComponent(orderId)}`, {
+    method: 'GET',
+    accessToken,
+  });
+}
+
+/**
+ * Estorno de order (Orders API).
+ * POST /v1/orders/{id}/refund
+ */
+export async function refundMercadoPagoOrder(input: {
+  orderId: string;
+  amount?: number;
+  reason?: string;
+}): Promise<{
+  refundId: string;
+  status: string;
+  amount: number | null;
+}> {
+  if (!isMercadoPagoConfigured()) {
+    throw Object.assign(new Error('MP_ACCESS_TOKEN não configurado.'), {
+      status: 503,
+      body: { code: 'NO_TOKEN' },
+    });
+  }
+  const orderId = String(input.orderId || '').trim();
+  if (!orderId) {
+    throw Object.assign(new Error('orderId obrigatório.'), { status: 400 });
+  }
+  // Estorno integral. Parcial: documentar depois (shape Orders ainda varia).
+  const refund = await mpFetch(`/v1/orders/${encodeURIComponent(orderId)}/refund`, {
+    method: 'POST',
+    headers: {
+      'X-Idempotency-Key': `refund-ord-${orderId}-full`,
+    },
+    body: JSON.stringify({}),
+  });
+
+  return {
+    refundId: String(refund?.id ?? orderId),
+    status: String(refund?.status ?? 'unknown'),
+    amount: input.amount != null ? Number(input.amount) : null,
+  };
 }
 
 /**
@@ -111,23 +443,48 @@ export function buildSplit(
   opts?: {
     deliveryFeeOverride?: number;
     discount?: number;
+    merchantDiscount?: number;
+    platformDiscount?: number;
     merchantAbsorbsDelivery?: number;
     itemUnits?: number;
     platformFeeOverride?: number;
     purpose?: 'order' | 'subscription';
   }
 ): PaymentSplit {
-  const deliveryFee =
-    typeof opts?.deliveryFeeOverride === 'number'
-      ? Math.max(0, opts.deliveryFeeOverride)
-      : resolveDeliveryFee(businessDeliveryFee);
-  const discount = Math.max(0, opts?.discount ?? 0);
+  const overrideRaw = opts?.deliveryFeeOverride as unknown;
+  const overrideNum =
+    overrideRaw == null || overrideRaw === ''
+      ? NaN
+      : typeof overrideRaw === 'number'
+        ? overrideRaw
+        : Number(overrideRaw);
+  const deliveryFee = Number.isFinite(overrideNum)
+    ? Math.max(0, overrideNum)
+    : resolveDeliveryFee(businessDeliveryFee);
+  const legacyDiscount = Math.max(0, opts?.discount ?? 0);
+  const merchantDiscount = Math.max(
+    0,
+    opts?.merchantDiscount ??
+      (opts?.platformDiscount != null
+        ? Math.max(0, legacyDiscount - Math.max(0, opts.platformDiscount))
+        : legacyDiscount)
+  );
+  const platformDiscount = Math.max(
+    0,
+    opts?.platformDiscount ?? Math.max(0, legacyDiscount - merchantDiscount)
+  );
+  const customerDiscount = merchantDiscount + platformDiscount;
   const merchantAbsorbsDelivery = Math.max(0, opts?.merchantAbsorbsDelivery ?? 0);
   const platformFee =
     typeof opts?.platformFeeOverride === 'number'
       ? Math.max(0, opts.platformFeeOverride)
       : resolvePlatformFee(opts?.itemUnits ?? 1);
-  const customerTotal = resolveCustomerTotal(subtotal, deliveryFee, discount, platformFee);
+  const customerTotal = resolveCustomerTotal(
+    subtotal,
+    deliveryFee,
+    customerDiscount,
+    platformFee
+  );
 
   if (opts?.purpose === 'subscription') {
     return {
@@ -144,7 +501,8 @@ export function buildSplit(
   const merchantAmount = Math.max(
     0,
     Math.round(
-      (resolveEstablishmentAmount(subtotal, discount) - merchantAbsorbsDelivery) * 100
+      (resolveEstablishmentAmount(subtotal, merchantDiscount) - merchantAbsorbsDelivery) *
+        100
     ) / 100
   );
 
@@ -416,6 +774,115 @@ export async function getPixPayout(payoutId: string): Promise<PixPayoutResult> {
  * Estorno total ou parcial de um pagamento MP.
  * POST /v1/payments/:id/refunds
  */
+/** Resumo do pagamento no MP para o HQ achar e estornar. */
+export type MpPaymentLookup = {
+  kind: 'pix' | 'card' | 'other';
+  paymentId: string;
+  orderId?: string;
+  status: string;
+  amount: number | null;
+  payerEmail?: string;
+  payerName?: string;
+  cardLastFour?: string;
+  cardBrand?: string;
+  installments?: number;
+  refundedAmount?: number;
+  dateApproved?: string;
+  howToRefund: string;
+};
+
+export async function lookupMercadoPagoPayment(
+  paymentOrOrderId: string
+): Promise<MpPaymentLookup> {
+  const id = String(paymentOrOrderId || '').trim();
+  if (!id) {
+    throw Object.assign(new Error('ID do pagamento obrigatório.'), { status: 400 });
+  }
+  if (!isMercadoPagoConfigured()) {
+    throw Object.assign(new Error('MP_ACCESS_TOKEN não configurado.'), {
+      status: 503,
+      body: { code: 'NO_TOKEN' },
+    });
+  }
+
+  let pay: any = null;
+  let orderId: string | undefined;
+
+  if (looksLikeMpOrderId(id)) {
+    const order = await mpFetch(`/v1/orders/${encodeURIComponent(id)}`, { method: 'GET' });
+    orderId = String(order?.id || id);
+    pay = firstOrderPayment(order);
+    if (!pay && order) {
+      // Order sem payment aninhado — devolve o que der.
+      const status = String(order?.status || '');
+      return {
+        kind: 'pix',
+        paymentId: orderId,
+        orderId,
+        status,
+        amount: order?.total_amount != null ? Number(order.total_amount) : null,
+        howToRefund:
+          'No app do Mercado Pago: Atividade → busque este pedido/pagamento → Estornar. O valor volta pelo mesmo Pix que o cliente usou. Não envie um Pix novo com o QR da cobrança.',
+      };
+    }
+  } else {
+    pay = await mpFetch(`/v1/payments/${encodeURIComponent(id)}`, { method: 'GET' });
+  }
+
+  const methodId = String(
+    pay?.payment_method_id || pay?.payment_method?.id || ''
+  ).toLowerCase();
+  const typeId = String(
+    pay?.payment_type_id || pay?.payment_method?.type || ''
+  ).toLowerCase();
+  const isPix = methodId === 'pix' || typeId === 'bank_transfer' || typeId.includes('pix');
+  const isCard =
+    typeId.includes('credit') ||
+    typeId.includes('debit') ||
+    methodId.includes('visa') ||
+    methodId.includes('master') ||
+    methodId.includes('elo') ||
+    methodId.includes('amex') ||
+    !!pay?.card;
+
+  const card = pay?.card || {};
+  const payer = pay?.payer || {};
+  const amount =
+    pay?.transaction_amount != null
+      ? Number(pay.transaction_amount)
+      : pay?.amount != null
+        ? Number(pay.amount)
+        : null;
+  const paymentId = String(pay?.id || id);
+  const kind: MpPaymentLookup['kind'] = isPix ? 'pix' : isCard ? 'card' : 'other';
+
+  const howToRefund =
+    kind === 'card'
+      ? 'Cartão: o estorno automático devolve no MESMO cartão. No app do MP → Atividade → abra este pagamento → Estornar. Não mande Pix para pagamento de cartão.'
+      : kind === 'pix'
+        ? 'Pix: no app do MP → Atividade → abra este pagamento → Estornar. O dinheiro volta para a conta Pix que pagou. O QR/copia-e-cola do pedido era só para COBRAR — não serve para devolver.'
+        : 'No app do Mercado Pago → Atividade → busque este ID → Estornar.';
+
+  return {
+    kind,
+    paymentId,
+    orderId,
+    status: String(pay?.status || ''),
+    amount,
+    payerEmail: payer?.email ? String(payer.email) : undefined,
+    payerName: [payer?.first_name, payer?.last_name].filter(Boolean).join(' ') || undefined,
+    cardLastFour: card?.last_four_digits ? String(card.last_four_digits) : undefined,
+    cardBrand: methodId || undefined,
+    installments: pay?.installments != null ? Number(pay.installments) : undefined,
+    refundedAmount:
+      pay?.transaction_amount_refunded != null
+        ? Number(pay.transaction_amount_refunded)
+        : undefined,
+    dateApproved: pay?.date_approved ? String(pay.date_approved) : undefined,
+    howToRefund,
+  };
+}
+
 export async function refundMercadoPagoPayment(input: {
   paymentId: string;
   amount?: number;

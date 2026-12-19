@@ -70,6 +70,38 @@ export async function POST(request: Request) {
       }
 
       const payoutId = String(body.payoutId);
+
+      // Fila manual (HQ): status vem do mark_paid — não consulta MP Payouts.
+      const manual = (state.manualWithdrawals || []).find((r) => r.id === payoutId);
+      if (manual) {
+        const owns =
+          manual.ownerType === 'driver'
+            ? manual.ownerId === session.userId
+            : state.shops.some(
+                (s) => s.businessId === manual.ownerId && s.ownerUserId === session.userId
+              );
+        if (!owns) {
+          return Response.json(
+            { ok: false, code: 'AUTH', message: 'Saque de outro titular.' },
+            { status: 403 }
+          );
+        }
+        const mapped =
+          manual.status === 'paid'
+            ? 'paid'
+            : manual.status === 'cancelled'
+              ? 'failed'
+              : 'pending';
+        return Response.json({
+          ok: true,
+          payoutId,
+          status: mapped,
+          entryId: manual.id,
+          manual: true,
+          amount: manual.amount,
+        });
+      }
+
       const status = await getPixPayout(payoutId);
 
       const linked = state.ledger.find(
@@ -184,7 +216,7 @@ export async function POST(request: Request) {
           message:
             maxPerDay === 1
               ? 'Você já fez o saque de hoje. Tente novamente amanhã.'
-              : `Limite de ${maxPerDay} saques por dia atingido.`,
+              : `Limite de ${maxPerDay} saques por dia atingido. Tente amanhã.`,
         },
         { status: 400 }
       );
@@ -192,22 +224,33 @@ export async function POST(request: Request) {
 
     const balance = ledgerBalance(state, ownerType, ownerId);
     const amount = Math.min(requested, Math.round(balance * 100) / 100);
-    if (amount < minWithdraw) {
+    // Piso absoluto: com minWithdraw=0 (teste) ainda não pode enfileirar R$ 0,00 no HQ.
+    if (amount < 0.01) {
       return Response.json(
         {
           ok: false,
           code: 'BALANCE',
           message:
-            amount < 0.01
-              ? 'Saldo insuficiente no ledger.'
-              : `Saldo insuficiente para o mínimo de R$ ${formatBrl(minWithdraw)}.`,
+            'Saldo insuficiente no ledger da nuvem. O frete ainda não espelhou — tente de novo em instantes.',
+        },
+        { status: 400 }
+      );
+    }
+    if (amount + 1e-9 < minWithdraw) {
+      return Response.json(
+        {
+          ok: false,
+          code: 'BALANCE',
+          message: `Saldo insuficiente para o mínimo de R$ ${formatBrl(minWithdraw)}.`,
         },
         { status: 400 }
       );
     }
 
     const mode = (process.env.MP_PAYOUT_MODE || 'live').trim().toLowerCase();
-    if (mode !== 'simulate' && !isMercadoPagoConfigured()) {
+    const manualMode = mode === 'manual';
+
+    if (!manualMode && mode !== 'simulate' && !isMercadoPagoConfigured()) {
       return Response.json(
         {
           ok: false,
@@ -236,16 +279,137 @@ export async function POST(request: Request) {
       });
     }
 
-    const result = await createPixPayout({
-      amount,
-      pixKey,
-      pixKeyType,
-      holderName,
-      document,
-      externalReference: entryId,
-      description: `Peça Já · Saque ${label}`.slice(0, 230),
-      idempotencyKey: `wd-${ownerType}-${ownerId}-${entryId}`,
-    });
+    // Modo manual: fila pra ops mandar Pix (Payouts MP ainda não liberado).
+    if (manualMode) {
+      await mutatePlatformState((s) => {
+        if (findWithdrawByEntryId(s, entryId)) {
+          return { state: s, result: { ok: true as const } };
+        }
+        const manual = {
+          id: entryId,
+          ownerType,
+          ownerId,
+          amount,
+          pixKey,
+          pixKeyType,
+          holderName,
+          document,
+          label: String(label || ownerId),
+          status: 'pending' as const,
+          createdAt: new Date().toISOString(),
+        };
+        return {
+          state: {
+            ...s,
+            ledger: [
+              ...s.ledger,
+              {
+                id: entryId,
+                ownerType,
+                ownerId,
+                kind: 'withdraw' as const,
+                amount,
+                note: `Saque manual pendente ${entryId}`,
+                createdAt: new Date().toISOString(),
+              },
+            ],
+            manualWithdrawals: [...(s.manualWithdrawals || []), manual],
+          },
+          result: { ok: true as const },
+        };
+      });
+
+      return Response.json({
+        ok: true,
+        entryId,
+        businessId: businessId || null,
+        driverId: isDriver ? ownerId : null,
+        applicationId: body.applicationId ?? null,
+        amount,
+        ownerType,
+        payoutId: entryId,
+        status: 'pending' as const,
+        manual: true,
+        message:
+          'Saque na fila. A Peça Já vai enviar o Pix pra chave cadastrada em breve.',
+      });
+    }
+
+    let result;
+    try {
+      result = await createPixPayout({
+        amount,
+        pixKey,
+        pixKeyType,
+        holderName,
+        document,
+        externalReference: entryId,
+        description: `Peça Já · Saque ${label}`.slice(0, 230),
+        idempotencyKey: `wd-${ownerType}-${ownerId}-${entryId}`,
+      });
+    } catch (err: any) {
+      const code = String(err?.body?.code || err?.code || '');
+      const unauthorized =
+        err?.status === 403 ||
+        code.includes('UNAUTHORIZED') ||
+        code.includes('PA_UNAUTHORIZED');
+      if (!unauthorized) throw err;
+
+      // Fallback automático se MP negar Payouts: mesma fila manual.
+      await mutatePlatformState((s) => {
+        if (findWithdrawByEntryId(s, entryId)) {
+          return { state: s, result: { ok: true as const } };
+        }
+        const manual = {
+          id: entryId,
+          ownerType,
+          ownerId,
+          amount,
+          pixKey,
+          pixKeyType,
+          holderName,
+          document,
+          label: String(label || ownerId),
+          status: 'pending' as const,
+          createdAt: new Date().toISOString(),
+          note: 'Fallback: MP Payouts UNAUTHORIZED',
+        };
+        return {
+          state: {
+            ...s,
+            ledger: [
+              ...s.ledger,
+              {
+                id: entryId,
+                ownerType,
+                ownerId,
+                kind: 'withdraw' as const,
+                amount,
+                note: `Saque manual pendente ${entryId}`,
+                createdAt: new Date().toISOString(),
+              },
+            ],
+            manualWithdrawals: [...(s.manualWithdrawals || []), manual],
+          },
+          result: { ok: true as const },
+        };
+      });
+
+      return Response.json({
+        ok: true,
+        entryId,
+        businessId: businessId || null,
+        driverId: isDriver ? ownerId : null,
+        applicationId: body.applicationId ?? null,
+        amount,
+        ownerType,
+        payoutId: entryId,
+        status: 'pending' as const,
+        manual: true,
+        message:
+          'Saque na fila. A Peça Já vai enviar o Pix pra chave cadastrada em breve.',
+      });
+    }
 
     if (result.status === 'failed') {
       return Response.json(

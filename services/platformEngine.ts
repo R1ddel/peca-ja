@@ -13,7 +13,7 @@ import {
   dummyPasswordCheck,
   newNumericCode,
 } from '@/services/platformCrypto';
-import { sendPasswordResetEmail } from '@/services/resetMail';
+import { sendPartnerWelcomeEmail, sendPasswordResetEmail } from '@/services/resetMail';
 import {
   mutatePlatformState,
   loadPlatformState,
@@ -31,7 +31,7 @@ import type {
 } from '@/services/platformTypes';
 import { mergeOrderFields, mergeOrdersPreferNewer } from '@/utils/orderMerge';
 import { hasOpenOrderCredit } from '@/services/orderLedgerServer';
-import { applyCeoBootstrap } from '@/services/platformRoles';
+import { applyCeoBootstrap, isStaffRole } from '@/services/platformRoles';
 import { handleAdminPlatformAction } from '@/services/platformAdminHandlers';
 import {
   dualWriteAuthSafe,
@@ -46,6 +46,14 @@ import { dualWriteShopSafe } from '@/services/relCatalogStore';
 import { dualWriteOrderSafe, dualWriteOrdersSafe } from '@/services/relOrdersStore';
 import { dualWriteLedgerSafe } from '@/services/relLedgerStore';
 import { dualWriteTicketSafe } from '@/services/relHqStore';
+import { assertOrderPaidOnMercadoPago } from '@/services/mpOrderPaymentGate';
+import { supportPinMatches } from '@/services/supportPin';
+import {
+  userDrivesOrder,
+  userMayAccessOrder,
+  userMayCreateOrder,
+  userOwnsBusiness as userOwnsBusinessAccess,
+} from '@/services/orderAccess';
 
 function publicUser(u: PlatformUser): AuthPublicUser {
   const { passwordHash: _h, passwordSalt: _s, ...rest } = u;
@@ -67,9 +75,7 @@ function requireUser(state: PlatformState, token?: string): PlatformUser | null 
 }
 
 function supportPinOk(pin?: string): boolean {
-  const expected = process.env.SUPPORT_PIN?.trim();
-  if (!expected) return false;
-  return !!pin && pin === expected;
+  return supportPinMatches(pin);
 }
 
 function orderVisibleToUser(order: Order, user: PlatformUser): boolean {
@@ -78,9 +84,7 @@ function orderVisibleToUser(order: Order, user: PlatformUser): boolean {
 }
 
 function userOwnsBusiness(state: PlatformState, user: PlatformUser, businessId: string): boolean {
-  return state.shops.some(
-    (s) => s.businessId === businessId && s.ownerUserId === user.id
-  );
+  return userOwnsBusinessAccess(state, user, businessId);
 }
 
 function ownedBusinessIds(state: PlatformState, user: PlatformUser): Set<string> {
@@ -94,13 +98,18 @@ function ownedBusinessIds(state: PlatformState, user: PlatformUser): Set<string>
 function sanitizeOrderForUser(
   order: Order,
   user: PlatformUser,
-  shops: Set<string>
+  shops: Set<string>,
+  state?: PlatformState
 ): Order {
   if (orderVisibleToUser(order, user)) return order;
-  if (shops.has(order.businessId)) {
+  if (shops.has(order.businessId) || [...shops].some((id) => id === order.businessId)) {
     // A loja precisa do código para conferir o que o motoboy mostrar. Não recebe o código do cliente.
     const { deliveryCode: _d, ...rest } = order;
     return rest;
+  }
+  if (state && userDrivesOrder(state, user, order)) {
+    const { deliveryCode: _delivery, ...forDriver } = order;
+    return forDriver;
   }
   const { pickupCode: _p, deliveryCode: _delivery, ...rest } = order as Order & {
     pickupCode?: string;
@@ -497,13 +506,13 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     if (!user) return { ok: false, code: 'AUTH', message: 'Sessão inválida ou expirada.' };
     const order = state.orders.find((o) => o.id === action.id);
     if (!order) return { ok: false, code: 'NOT_FOUND', message: 'Pedido não encontrado.' };
-    const allowed =
-      orderVisibleToUser(order, user) ||
-      userOwnsBusiness(state, user, order.businessId);
-    if (!allowed) {
+    if (!userMayAccessOrder(state, user, order)) {
       return { ok: false, code: 'AUTH', message: 'Sem permissão para este pedido.' };
     }
-    return { ok: true, order: sanitizeOrderForUser(order, user, ownedBusinessIds(state, user)) };
+    return {
+      ok: true,
+      order: sanitizeOrderForUser(order, user, ownedBusinessIds(state, user), state),
+    };
   }
 
   if (action.action === 'upsert_order') {
@@ -514,16 +523,28 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     if (!order?.id) {
       return { ok: false, code: 'VALIDATION', message: 'Pedido inválido.' };
     }
+    const existingForGate = state0.orders.find((o) => o.id === order.id);
+    const paidGate = await assertOrderPaidOnMercadoPago(order, {
+      existing: existingForGate,
+      knownOrders: state0.orders,
+    });
+    if (!paidGate.ok) {
+      return { ok: false, code: paidGate.code, message: paidGate.message };
+    }
     let mirrored: Order | null = null;
     const out = await mutatePlatformState((state) => {
       const existing = state.orders.find((o) => o.id === order.id);
-      if (existing && !orderVisibleToUser(existing, user) && existing.userId !== user.id) {
-        // Permite atualização de status por quem já tem o pedido (comércio/entregador via mesmo token de conta)
-        if (existing.userId && existing.userId !== user.id && order.userId !== user.id) {
-          // Ainda permite merge se o caller é o mesmo userId do pedido
-        }
+      if (existing && !userMayAccessOrder(state, user, existing)) {
+        return {
+          state,
+          result: {
+            ok: false as const,
+            code: 'AUTH',
+            message: 'Sem permissão para alterar este pedido.',
+          },
+        };
       }
-      if (!existing && order.userId && order.userId !== user.id) {
+      if (!existing && !userMayCreateOrder(user, order)) {
         return {
           state,
           result: {
@@ -550,7 +571,17 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
       const stamp = new Date().toISOString();
       const safeOrder =
         existing && !orderVisibleToUser(existing, user)
-          ? { ...order, pickupCode: existing.pickupCode, deliveryCode: existing.deliveryCode }
+          ? {
+              ...order,
+              userId: existing.userId,
+              pickupCode: existing.pickupCode,
+              deliveryCode: existing.deliveryCode,
+              total: existing.total,
+              establishmentAmount: existing.establishmentAmount,
+              driverAmount: existing.driverAmount,
+              paymentConfirmed: existing.paymentConfirmed,
+              paymentId: existing.paymentId,
+            }
           : order;
       const orders =
         idx >= 0
@@ -559,7 +590,16 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
                 ? { ...mergeOrderFields(o, safeOrder), updatedAt: stamp }
                 : o
             )
-          : [...state.orders, { ...safeOrder, userId: user.id, updatedAt: safeOrder.updatedAt || stamp }];
+          : [
+              ...state.orders,
+              {
+                ...safeOrder,
+                userId: isStaffRole(applyCeoBootstrap(user).platformRole)
+                  ? safeOrder.userId || user.id
+                  : user.id,
+                updatedAt: safeOrder.updatedAt || stamp,
+              },
+            ];
       const saved = orders.find((o) => o.id === order.id)!;
       mirrored = saved;
       return {
@@ -576,32 +616,63 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     const user = requireUser(state0, action.token);
     if (!user) return { ok: false, code: 'AUTH', message: 'Sessão inválida ou expirada.' };
     const incoming = Array.isArray(action.orders) ? action.orders : [];
+    for (const inc of incoming as Order[]) {
+      if (!inc?.id) continue;
+      const existingForGate = state0.orders.find((o) => o.id === inc.id);
+      const paidGate = await assertOrderPaidOnMercadoPago(inc, {
+        existing: existingForGate,
+        knownOrders: state0.orders,
+      });
+      if (!paidGate.ok) {
+        return { ok: false, code: paidGate.code, message: paidGate.message };
+      }
+    }
     let mirroredOrders: Order[] = [];
     const out = await mutatePlatformState((state) => {
       // Local-first: merge com proteção — não deixa zerar total financeiro de pedido alheio
-      const safeIncoming = (incoming as Order[]).map((inc) => {
+      const owned = ownedBusinessIds(state, user);
+      const staff = isStaffRole(applyCeoBootstrap(user).platformRole);
+      const safeIncoming = (incoming as Order[]).flatMap((inc) => {
+        if (!inc?.id) return [];
         const prev = state.orders.find((o) => o.id === inc.id);
-        if (!prev) return inc;
-        if (prev.userId && prev.userId !== user.id && inc.userId !== user.id) {
-          return {
-            ...inc,
-            total: prev.total,
-            establishmentAmount: prev.establishmentAmount,
-            driverAmount: prev.driverAmount,
-            pickupCode: prev.pickupCode,
-            deliveryCode: prev.deliveryCode,
-            customerPhone: prev.customerPhone,
-          };
+        if (!prev) {
+          if (!userMayCreateOrder(user, inc)) return [];
+          return [{ ...inc, userId: staff ? inc.userId || user.id : user.id }];
         }
-        return inc;
+        if (!userMayAccessOrder(state, user, prev)) return [];
+        if (prev.userId && prev.userId !== user.id) {
+          return [
+            {
+              ...inc,
+              // Nunca deixa loja/entregador sobrescrever dono, valores ou códigos.
+              userId: prev.userId,
+              total: prev.total,
+              establishmentAmount: prev.establishmentAmount,
+              driverAmount: prev.driverAmount,
+              pickupCode: prev.pickupCode,
+              deliveryCode: prev.deliveryCode,
+              customerPhone: prev.customerPhone,
+              paymentConfirmed: prev.paymentConfirmed,
+              paymentId: prev.paymentId,
+            },
+          ];
+        }
+        return [inc];
       });
       const orders = mergeOrdersPreferNewer(state.orders, safeIncoming);
       mirroredOrders = safeIncoming;
+      const visible = orders.filter(
+        (o) =>
+          orderVisibleToUser(o, user) ||
+          owned.has(o.businessId) ||
+          staff ||
+          userDrivesOrder(state, user, o)
+      );
       return {
         state: { ...state, orders },
         result: {
           ok: true as const,
-          orders: orders.map((o) => sanitizeOrderForUser(o, user, ownedBusinessIds(state, user))),
+          orders: visible.map((o) => sanitizeOrderForUser(o, user, owned, state)),
           revision: state.revision + 1,
         },
       };
@@ -700,6 +771,32 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
       0
     );
     return { ok: true, entries, balance };
+  }
+
+  if (action.action === 'my_withdrawals') {
+    const state = await loadPlatformState();
+    const user = requireUser(state, action.token);
+    if (!user) return { ok: false, code: 'AUTH', message: 'Sessão inválida ou expirada.' };
+    const want = action.ownerType || 'driver';
+    const list = (state.manualWithdrawals || []).filter((r) => {
+      if (want === 'driver') {
+        return r.ownerType === 'driver' && r.ownerId === user.id;
+      }
+      const businessId = String(action.businessId || '').trim();
+      if (!businessId || !userOwnsBusiness(state, user, businessId)) return false;
+      return r.ownerType === 'merchant' && r.ownerId === businessId;
+    });
+    return {
+      ok: true,
+      withdrawals: list.map((r) => ({
+        id: r.id,
+        ownerType: r.ownerType,
+        amount: r.amount,
+        status: r.status,
+        createdAt: r.createdAt,
+        paidAt: r.paidAt || null,
+      })),
+    };
   }
 
   if (action.action === 'ledger_post') {
@@ -985,7 +1082,7 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     if (input.email.trim().toLowerCase() !== emailKey) {
       return { ok: false, code: 'AUTH', message: 'Só dá para enviar o próprio cadastro.' };
     }
-    return mutatePlatformState((state) => {
+    const out = await mutatePlatformState((state) => {
       const now = new Date().toISOString();
       const apps = state.applications || [];
       // 1) id local  2) mesmo e-mail (prioriza aprovado — HQ pode ter aprovado outro id)
@@ -1042,13 +1139,119 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
           localApplicationId: input.id,
         },
       };
+      const isNew = idx < 0;
       const applications =
         idx >= 0
           ? apps.map((a, i) => (i === idx ? next : a))
           : [next, ...apps];
       return {
         state: { ...state, applications },
-        result: { ok: true as const, application: next },
+        result: { ok: true as const, application: next, isNew },
+      };
+    });
+    if (
+      out &&
+      typeof out === 'object' &&
+      (out as { ok?: boolean }).ok &&
+      (out as { isNew?: boolean }).isNew
+    ) {
+      void sendPartnerWelcomeEmail({
+        email: emailKey,
+        name: input.name,
+        role: 'driver',
+        kind: 'received',
+      });
+    }
+    return out;
+  }
+
+  if (action.action === 'support_order_ready') {
+    if (!supportPinOk(action.pin)) {
+      return { ok: false, code: 'AUTH', message: 'PIN de suporte inválido.' };
+    }
+    const orderId = String(action.orderId || '').trim();
+    if (!orderId) {
+      return { ok: false, code: 'VALIDATION', message: 'orderId obrigatório.' };
+    }
+    const offerToFleetId = String(action.offerToFleetId || '').trim() || null;
+    const now = new Date();
+    const expires = new Date(now.getTime() + 10 * 60 * 1000);
+    return mutatePlatformState((state) => {
+      const orders = [...(state.orders || [])];
+      const idx = orders.findIndex((o: any) => o?.id === orderId);
+      if (idx < 0) {
+        return {
+          state,
+          result: { ok: false as const, code: 'NOT_FOUND', message: 'Pedido não encontrado.' },
+        };
+      }
+      const current: any = orders[idx];
+      const next = {
+        ...current,
+        status: 'preparando',
+        kitchenReadyAt: now.toISOString(),
+        preparedLineIds: Array.isArray(current.items)
+          ? current.items.map((i: any) => i.lineId).filter(Boolean)
+          : current.preparedLineIds,
+        offeredToDriverId: offerToFleetId || current.offeredToDriverId || null,
+        offerExpiresAt: offerToFleetId ? expires.toISOString() : current.offerExpiresAt || null,
+        offerOpenAt: offerToFleetId ? null : current.offerOpenAt || null,
+        offerDeclinedBy: [],
+        updatedAt: now.toISOString(),
+      };
+      orders[idx] = next;
+      return {
+        state: { ...state, orders },
+        result: {
+          ok: true as const,
+          order: {
+            id: next.id,
+            status: next.status,
+            kitchenReadyAt: next.kitchenReadyAt,
+            offeredToDriverId: next.offeredToDriverId,
+            offerExpiresAt: next.offerExpiresAt,
+            businessName: next.businessName,
+            city: next.city,
+          },
+        },
+      };
+    });
+  }
+
+  if (action.action === 'support_approve_driver') {
+    if (!supportPinOk(action.pin)) {
+      return { ok: false, code: 'AUTH', message: 'PIN de suporte inválido.' };
+    }
+    const email = String(action.email || '')
+      .trim()
+      .toLowerCase();
+    const applicationId = String(action.applicationId || '').trim();
+    return mutatePlatformState((state) => {
+      const now = new Date().toISOString();
+      const approved: { id: string; email: string; name: string }[] = [];
+      const applications = (state.applications || []).map((a) => {
+        if (a.role !== 'driver') return a;
+        if (a.status === 'rejected') return a;
+        if (applicationId && a.id !== applicationId) return a;
+        if (email && a.email.trim().toLowerCase() !== email) return a;
+        if (!applicationId && !email && a.status === 'approved') return a;
+        approved.push({ id: a.id, email: a.email, name: a.name });
+        const raw = { ...(a.raw || {}) };
+        raw.termsStatus = raw.termsStatus || 'accepted';
+        return {
+          ...a,
+          status: 'approved' as const,
+          updatedAt: now,
+          raw,
+          timeline: [
+            ...(a.timeline || []),
+            { at: now, text: 'Aprovado pelo suporte (piloto).' },
+          ],
+        };
+      });
+      return {
+        state: { ...state, applications },
+        result: { ok: true as const, approved, count: approved.length },
       };
     });
   }

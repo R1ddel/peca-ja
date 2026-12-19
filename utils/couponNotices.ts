@@ -3,7 +3,8 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getBusinessById } from '@/data/businesses';
-import { couponUseKey, loadUsedCouponKeys } from '@/utils/couponUses';
+import { customerCanUsePromo } from '@/utils/coupons';
+import { couponUseKey, loadCouponUseCounts } from '@/utils/couponUses';
 import {
   formatPromoSummary,
   listRedeemablePromos,
@@ -50,10 +51,14 @@ export async function listCouponNotices(userId?: string | null): Promise<CouponN
   const promos = await listRedeemablePromos();
   let notices = promos.map(promoToNotice);
   if (userId) {
-    const used = new Set(await loadUsedCouponKeys(userId));
-    notices = notices.filter(
-      (notice) => !used.has(couponUseKey({ merchantPromoId: notice.id, code: notice.code }))
-    );
+    const counts = await loadCouponUseCounts(userId);
+    notices = notices.filter((notice) => {
+      const promo = promos.find((p) => p.id === notice.id);
+      if (!promo) return false;
+      const key = couponUseKey({ merchantPromoId: promo.id, code: promo.code });
+      const used = key ? counts[key] ?? 0 : 0;
+      return customerCanUsePromo(promo, used);
+    });
   }
   return notices;
 }

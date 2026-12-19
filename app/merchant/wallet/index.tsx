@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -6,6 +6,7 @@ import {
   ScrollView,
   TouchableOpacity,
   Alert,
+  InteractionManager,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, router } from 'expo-router';
@@ -32,6 +33,14 @@ import {
   pixKeyTypeLabel,
   canRequestWithdraw,
   ensureWithdrawalReceipts,
+  getWallet,
+  peekActiveMerchantWallet,
+  peekMerchantDisplayBalance,
+  peekMerchantLedgerBalance,
+  peekWithdrawableBalance,
+  rememberMerchantDisplayBalance,
+  rememberMerchantLedgerBalance,
+  warmMerchantWalletCache,
 } from '@/utils/merchantWallet';
 import { formatPrice } from '@/data/businesses';
 import { theme } from '@/constants/theme';
@@ -48,49 +57,142 @@ function maskPix(key: string | null) {
 export default function MerchantWalletScreen() {
   const { user } = useAuth();
   const { orders } = useOrders();
-  const [wallet, setWallet] = useState<MerchantWallet | null>(null);
+  const ordersRef = useRef(orders);
+  ordersRef.current = orders;
+
+  const seededWallet = peekActiveMerchantWallet();
+  const [wallet, setWallet] = useState<MerchantWallet | null>(() => seededWallet);
   const [shopName, setShopName] = useState('');
   const [canWithdraw, setCanWithdraw] = useState(false);
-  const [ledgerBalance, setLedgerBalance] = useState<number | null>(null);
+  const [ledgerBalance, setLedgerBalance] = useState<number | null>(() =>
+    peekMerchantLedgerBalance(seededWallet?.businessId)
+  );
+  // Frame zero: nunca calcular R$ 0 por wallet null — usa último saldo pintado.
+  const [paintedBalance, setPaintedBalance] = useState(() => peekWithdrawableBalance());
+  /** Só true após probe real falhar — nunca no boot com ledger ainda null. */
+  const [cloudOffline, setCloudOffline] = useState(false);
+
+  const paintBalance = useCallback(
+    (businessId: string, nextWallet: MerchantWallet | null, ledger: number | null | undefined) => {
+      const live = withdrawableBalance(nextWallet, ledger);
+      const remembered = peekMerchantDisplayBalance(businessId);
+      const hasPaidWithdraw = (nextWallet?.entries || []).some(
+        (e) => e.type === 'withdrawal' && e.status === 'paid'
+      );
+      // Evita flash 0→1 enquanto sync de pedidos ainda não creditou.
+      // Não segura saldo positivo depois que o HQ já marcou o Pix como pago.
+      if (
+        !hasPaidWithdraw &&
+        live < 0.01 &&
+        remembered >= 0.01 &&
+        (!nextWallet || (nextWallet.entries?.length ?? 0) === 0)
+      ) {
+        setPaintedBalance(remembered);
+        return;
+      }
+      setPaintedBalance(live);
+      rememberMerchantDisplayBalance(businessId, live);
+    },
+    []
+  );
+
+  const applyCachedWallet = useCallback(() => {
+    const seeded = peekActiveMerchantWallet();
+    const bal = peekWithdrawableBalance(seeded?.businessId);
+    setPaintedBalance(bal);
+    if (!seeded) return;
+    setWallet(seeded);
+    setLedgerBalance(peekMerchantLedgerBalance(seeded.businessId));
+  }, []);
 
   const refresh = useCallback(async () => {
-    const sess = await getStaffSession();
+    // 1) Só síncrono — zero await antes da paint do saldo em cache.
+    applyCachedWallet();
+
+    const [sess, ctx] = await Promise.all([
+      getStaffSession(),
+      resolveOperatorMerchantContext(user?.email),
+    ]);
     setCanWithdraw(!sess || staffCan(sess.role, 'withdraw'));
 
-    const { app, shop } = await resolveOperatorMerchantContext(user?.email);
-    if (!app || !shop) {
-      setWallet(null);
-      setLedgerBalance(null);
-      return;
-    }
+    const { app, shop } = ctx;
+    if (!app || !shop) return;
     setShopName(shop.name);
-    const mine = orders.filter((o) => o.businessId === shop.businessId);
+
+    // 2) Storage local — ainda sem sync/nuvem.
+    await warmMerchantWalletCache(shop.businessId);
+    const local = peekActiveMerchantWallet() ?? (await getWallet(shop.businessId));
+    const ledgerHint = peekMerchantLedgerBalance(shop.businessId);
+    if (local) {
+      setWallet(local);
+      setLedgerBalance(ledgerHint);
+      paintBalance(shop.businessId, local, ledgerHint);
+    }
+
+    // 3) Pesado depois da paint (não bloqueia o R$ em tela).
+    await new Promise<void>((resolve) => {
+      InteractionManager.runAfterInteractions(() => resolve());
+    });
+
+    const mine = ordersRef.current.filter((o) => o.businessId === shop.businessId);
     let next = await syncWalletFromOrders(shop.businessId, app.id, mine);
     next = (await ensureWithdrawalReceipts(shop.businessId)) ?? next;
     setWallet(next);
+    paintBalance(shop.businessId, next, peekMerchantLedgerBalance(shop.businessId));
 
-    const token = await getPlatformToken();
-    if (token) {
-      const led = await platformLedgerList('merchant', shop.businessId, token);
-      if (led && led.ok && typeof (led as any).balance === 'number') {
-        setLedgerBalance(Number((led as any).balance));
-      } else {
-        setLedgerBalance(null);
+    try {
+      const token = await getPlatformToken();
+      if (!token) {
+        // Sessão ausente ≠ API fora; banner “sem nuvem” só se já há saldo local pra sacar.
+        setCloudOffline(true);
+        return;
       }
-    } else {
-      setLedgerBalance(null);
+
+      const { syncMerchantPendingWithdrawals } = await import('@/services/merchantWithdraw');
+      next = await syncMerchantPendingWithdrawals(shop.businessId, next);
+      setWallet(next);
+      // Após HQ marcar pago: status Pago + saldo (pode ir a negativo) na hora.
+      paintBalance(shop.businessId, next, peekMerchantLedgerBalance(shop.businessId));
+
+      const led = await platformLedgerList('merchant', shop.businessId, token);
+      if (!led) {
+        setCloudOffline(true);
+        return;
+      }
+      if (led.ok && typeof (led as any).balance === 'number') {
+        const cloud = Number((led as any).balance);
+        rememberMerchantLedgerBalance(shop.businessId, cloud);
+        setLedgerBalance(cloud);
+        setCloudOffline(false);
+        paintBalance(shop.businessId, next, cloud);
+        return;
+      }
+      // API respondeu (ex.: auth/erro de negócio) — não é “sem conexão”.
+      setCloudOffline(false);
+      paintBalance(shop.businessId, next, peekMerchantLedgerBalance(shop.businessId));
+    } catch {
+      setCloudOffline(true);
     }
-  }, [user?.email, orders]);
+  }, [user?.email, applyCachedWallet, paintBalance]);
 
   useFocusEffect(
     useCallback(() => {
+      applyCachedWallet();
       void refresh();
-    }, [refresh])
+    }, [refresh, applyCachedWallet])
   );
+
+  useEffect(() => {
+    if (!wallet?.businessId) return;
+    rememberMerchantDisplayBalance(
+      wallet.businessId,
+      withdrawableBalance(wallet, ledgerBalance)
+    );
+  }, [wallet, ledgerBalance]);
 
   const localSigned = walletSignedBalance(wallet);
   const localAvailable = Math.max(0, localSigned);
-  const displayBalance = withdrawableBalance(wallet, ledgerBalance);
+  const displayBalance = paintedBalance;
   const cloudShort =
     ledgerBalance != null && ledgerBalance + 0.009 < localAvailable;
   const pendingCloud = orders.filter(
@@ -107,17 +209,23 @@ export default function MerchantWalletScreen() {
   const todayCount = withdrawalsToday(wallet);
   const withdrawGate = canRequestWithdraw(
     wallet,
-    Math.min(displayBalance, Math.max(WALLET_MIN_WITHDRAW, displayBalance))
+    Math.min(displayBalance, Math.max(WALLET_MIN_WITHDRAW, displayBalance)),
+    { available: displayBalance }
   );
 
   const entries = useMemo(() => wallet?.entries ?? [], [wallet]);
 
-  function onWithdraw() {
+  async function onWithdraw() {
     if (!canWithdraw) {
       Alert.alert('Saque', 'Só dono ou gerente podem pedir saque.');
       return;
     }
-    if (!wallet?.pixKey) {
+    // Relê do storage — evita falso "cadastre a chave" com estado stale/null.
+    const { shop } = await resolveOperatorMerchantContext(user?.email);
+    const fresh = shop ? await getWallet(shop.businessId) : wallet;
+    if (fresh?.pixKey && fresh.pixKeyType) {
+      setWallet(fresh);
+    } else if (!fresh?.pixKey) {
       Alert.alert('Chave Pix', 'Cadastre sua chave Pix antes de sacar.', [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -138,7 +246,19 @@ export default function MerchantWalletScreen() {
       Alert.alert('Limite diário', 'Você já fez o saque de hoje. Tente novamente amanhã.');
       return;
     }
-    router.push('/merchant/wallet/withdraw' as any);
+    const w = fresh ?? wallet;
+    router.push({
+      pathname: '/merchant/wallet/withdraw' as any,
+      params: {
+        businessId: shop?.businessId || w?.businessId || '',
+        applicationId: w?.applicationId || '',
+        pixKey: w?.pixKey || '',
+        pixKeyType: w?.pixKeyType || '',
+        pixHolderName: w?.pixHolderName || '',
+        pixDocument: w?.pixDocument || '',
+        balanceHint: String(displayBalance),
+      },
+    });
   }
 
   return (
@@ -149,32 +269,32 @@ export default function MerchantWalletScreen() {
         <View style={styles.hero}>
           <Text style={styles.heroLabel}>Saldo para saque</Text>
           <Text style={styles.heroValue}>{formatPrice(displayBalance)}</Text>
-          <Text style={styles.heroSub}>
-            Entra na entrega, nesta carteira. O saque sai deste valor
-            {ledgerBalance != null ? `, no teto da nuvem (${formatPrice(Math.max(0, ledgerBalance))})` : ''}.
-          </Text>
+          <Text style={styles.heroSub}>Disponível para saque</Text>
           <Text style={styles.heroShop}>{shopName || 'Sua loja'}</Text>
-          {cloudShort || pendingCloud > 0 || splitHeld > 0 || (ledgerBalance == null && localAvailable >= 0.01) ? (
+          {cloudShort ||
+          pendingCloud > 0 ||
+          splitHeld > 0 ||
+          (cloudOffline && localAvailable >= 0.01) ? (
             <View style={styles.debtBanner}>
               <Ionicons name="cloud-offline" size={18} color="#92400E" />
               <View style={{ flex: 1 }}>
                 <Text style={styles.debtTitle}>
                   {splitHeld > 0
-                    ? 'O gateway ainda não enviou o Pix'
+                    ? 'Repasse pendente'
                     : cloudShort
-                      ? 'Nuvem confirmou menos'
+                      ? 'Saldo limitado pela nuvem'
                       : pendingCloud > 0
-                        ? 'Nuvem não confirmou o crédito'
-                        : 'Nuvem desconectada'}
+                        ? 'Aguardando crédito na nuvem'
+                        : 'Sem conexão com a nuvem'}
                 </Text>
                 <Text style={styles.debtText}>
                   {splitHeld > 0
-                    ? 'A entrega foi confirmada, mas a chave Pix não está no servidor ou o Mercado Pago recusou. O valor continua nesta carteira. Salve a chave de novo e o próximo pedido tenta o repasse outra vez.'
+                    ? 'Confira a chave Pix da loja e tente de novo no próximo pedido.'
                     : cloudShort
-                      ? `Esta carteira tem ${formatPrice(localAvailable)}. A nuvem tem ${formatPrice(Math.max(0, ledgerBalance ?? 0))}. O saque fica no menor valor até a nuvem aceitar.`
+                      ? `Saque limitado a ${formatPrice(Math.max(0, ledgerBalance ?? 0))}.`
                       : pendingCloud > 0
-                      ? `${pendingCloud === 1 ? '1 pedido entregue' : `${pendingCloud} pedidos entregues`} ainda sem crédito na nuvem. O saldo daqui pode subir, mas o Pix do servidor pode recusar.`
-                      : 'Sem sessão da nuvem. O número é desta carteira. O servidor pode recusar o Pix se o crédito de lá não entrou.'}
+                      ? 'Alguns pedidos ainda não entraram no saldo da nuvem.'
+                      : 'Entre na conta para sacar pela nuvem.'}
                 </Text>
               </View>
             </View>
@@ -208,7 +328,7 @@ export default function MerchantWalletScreen() {
           <>
             <TouchableOpacity
               style={[styles.withdrawBtn, displayBalance < WALLET_MIN_WITHDRAW && styles.withdrawBtnOff]}
-              onPress={onWithdraw}
+              onPress={() => void onWithdraw()}
               activeOpacity={0.85}
             >
               <Ionicons name="arrow-up-circle" size={22} color="#fff" />
@@ -274,32 +394,13 @@ export default function MerchantWalletScreen() {
           <Text style={styles.rulesTitle}>Como funciona</Text>
           <Rule
             icon="checkmark-circle-outline"
-            text="No Pix ou no cartão, depois que o cliente e o entregador confirmam, o gateway envia a parte da loja para a chave Pix. A taxa fica na Peça Já. O frete vai para quem entregou."
-          />
-          <Rule
-            icon="flash-outline"
-            text="O saque sai desta carteira, neste aparelho. Se a nuvem tiver confirmado menos, o valor fica limitado a ela."
-          />
-          <Rule
-            icon="cash-outline"
-            text="Pedido em dinheiro: a loja fica com a cédula. A taxa Peça Já vira débito e é abatida no próximo Pix/cartão (não no frete)."
+            text="Após a entrega, o valor da loja vai para a chave Pix cadastrada."
           />
           <Rule
             icon="wallet-outline"
-            text={`Mínimo de ${formatPrice(WALLET_MIN_WITHDRAW)} por saque e no máximo ${WALLET_MAX_WITHDRAWS_PER_DAY} saque por dia.`}
+            text={`Saque mínimo ${formatPrice(WALLET_MIN_WITHDRAW)} · até ${WALLET_MAX_WITHDRAWS_PER_DAY} por dia.`}
           />
-          <Rule
-            icon="key-outline"
-            text="É preciso ter uma chave Pix cadastrada (uma vez) para pedir saque."
-          />
-          <Rule
-            icon="close-circle-outline"
-            text="Se o pedido for cancelado depois da entrega, o crédito sai deste saldo."
-          />
-          <Rule
-            icon="list-outline"
-            text="Cada saque pago gera um comprovante no extrato (código, autenticação e chave Pix), para copiar ou compartilhar."
-          />
+          <Rule icon="key-outline" text="Cadastre a chave Pix uma vez antes de sacar." />
         </View>
 
         <Text style={styles.sectionTitle}>Extrato</Text>

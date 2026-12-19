@@ -55,16 +55,42 @@ export function isSharedPublicWeb(): boolean {
   return true;
 }
 
-/** Demo de cidade só em desenvolvimento. */
+function isTestCatalog29Env(): boolean {
+  return (process.env.EXPO_PUBLIC_TEST_CATALOG_29 || '').trim() === '1';
+}
+
+/** Pack gitignored com ENABLE=true — funciona mesmo se o .env não for inlined no export web. */
+function isTestCatalog29FileEnabled(): boolean {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('../data/testCatalog29') as {
+      TEST_CATALOG_29_ENABLE?: boolean;
+      TEST_SHOPS_29?: unknown[];
+    };
+    return !!mod.TEST_CATALOG_29_ENABLE && (mod.TEST_SHOPS_29?.length ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isTestCatalog29Active(): boolean {
+  return isTestCatalog29Env() || isTestCatalog29FileEnabled();
+}
+
+/** Demo de cidade só em desenvolvimento / flags de teste. */
 export function isDemoCityAllowed(): boolean {
   if (typeof __DEV__ !== 'undefined' && __DEV__) return true;
+  if (isTestCatalog29Active()) return true;
   return (process.env.EXPO_PUBLIC_ALLOW_DEMO_CITY || '').trim() === '1';
 }
 
 function envDemoId(): DemoLocationId | null {
   if (!isDemoCityAllowed()) return null;
   const raw = (process.env.EXPO_PUBLIC_DEMO_LOCATION || '').trim().toLowerCase();
-  if (!raw || raw === '0' || raw === 'off' || raw === 'false') return null;
+  // off / vazio: nunca força cidade (GPS real). Catálogo demo não sobrescreve coords.
+  if (!raw || raw === '0' || raw === 'off' || raw === 'false') {
+    return null;
+  }
   if (raw === 'capao' || raw === 'vale-do-capao' || raw === 'vale_do_capao') {
     return 'vale-do-capao';
   }
@@ -111,19 +137,18 @@ export async function hydrateDemoLocation(): Promise<DemoLocation | null> {
   try {
     const stored = await AsyncStorage.getItem(STORAGE_KEY);
     if (stored === null) {
+      // Sem auto-Mucugê: GPS real até o usuário escolher cidade demo no UI.
       cachedId = envDemoId();
-      // Web dev: sem GPS, catálogo demo evita home vazia nos testes no browser.
-      if (
-        !cachedId &&
-        typeof __DEV__ !== 'undefined' &&
-        __DEV__ &&
-        Platform.OS === 'web'
-      ) {
-        cachedId = 'mucuge';
-        await AsyncStorage.setItem(STORAGE_KEY, 'mucuge');
-      }
     } else {
       cachedId = parseStoredId(stored);
+      // "mucuge" legado no storage: limpa se o env pediu off (produção / GPS real).
+      if (cachedId && !envDemoId() && !isTestCatalog29Active()) {
+        const envRaw = (process.env.EXPO_PUBLIC_DEMO_LOCATION || '').trim().toLowerCase();
+        if (!envRaw || envRaw === '0' || envRaw === 'off' || envRaw === 'false') {
+          cachedId = null;
+          await AsyncStorage.setItem(STORAGE_KEY, 'off');
+        }
+      }
     }
   } catch {
     cachedId = envDemoId();

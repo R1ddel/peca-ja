@@ -18,7 +18,7 @@ export default function Root({ children }: { children: ReactNode }) {
         <meta name="referrer" content="strict-origin-when-cross-origin" />
         <meta
           httpEquiv="Content-Security-Policy"
-          content="default-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; img-src 'self' data: https: blob:; font-src 'self' data: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self' 'unsafe-inline' https://*.expo.dev; frame-src 'self' https://maps.google.com https://www.google.com https://google.com https://*.google.com; connect-src 'self' https://api-production-8092.up.railway.app https://api.peca-ja.expo.app https://*.expo.dev https://api.mercadopago.com https://api.resend.com https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://tile.openstreetmap.de https://router.project-osrm.org https://*.googleapis.com https://*.gstatic.com;"
+          content="default-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; img-src 'self' data: https: blob: http://localhost:8787 http://127.0.0.1:8787; font-src 'self' data: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self' 'unsafe-inline' https://*.expo.dev; frame-src 'self' https://maps.google.com https://www.google.com https://google.com https://*.google.com; connect-src 'self' http://localhost:8787 http://127.0.0.1:8787 https://api-production-8092.up.railway.app https://api.peca-ja.expo.app https://*.expo.dev https://api.mercadopago.com https://api.resend.com https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://tile.openstreetmap.de https://router.project-osrm.org https://*.googleapis.com https://*.gstatic.com;"
         />
 
         {/*
@@ -39,6 +39,21 @@ export default function Root({ children }: { children: ReactNode }) {
 const responsiveBackground = `
 body {
   background-color: #fff;
+}
+input,
+textarea,
+select,
+[contenteditable="true"] {
+  outline: none !important;
+  box-shadow: none !important;
+  -webkit-appearance: none;
+  appearance: none;
+}
+input:focus,
+textarea:focus,
+select:focus {
+  outline: none !important;
+  box-shadow: none !important;
 }
 @media (prefers-color-scheme: dark) {
   body {

@@ -62,11 +62,13 @@ export function CustomerChatWatcher() {
       body: newest.preview,
     });
 
+    const order = myOrders.find((o) => o.id === newest.orderId);
     void alertIncomingChat({
       title: `💬 ${who} mandou mensagem`,
       preview: newest.preview,
       orderId: newest.orderId,
       peer: newest.peer,
+      orderStatus: order?.status,
     });
   }, [user?.id, myOrders, onPartnerPanel]);
 

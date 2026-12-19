@@ -14,6 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import QRCode from 'react-native-qrcode-svg';
 import { theme } from '@/constants/theme';
 import { formatPrice } from '@/data/businesses';
+import { router } from 'expo-router';
 import {
   PixCharge,
   PaymentError,
@@ -24,6 +25,7 @@ import {
   CreatePixChargeInput,
   verifyPixPayment,
 } from '@/services/payment';
+import { loginHref } from '@/utils/authReturnTo';
 
 type PaymentScreenProps = {
   visible: boolean;
@@ -52,6 +54,7 @@ export function PaymentScreen({
   const [loading, setLoading] = useState(false);
   const [charge, setCharge] = useState<PixCharge | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsLogin, setNeedsLogin] = useState(false);
   const [copied, setCopied] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [confirming, setConfirming] = useState(false);
@@ -75,6 +78,7 @@ export function PaymentScreen({
       cleanup();
       setCharge(null);
       setError(null);
+      setNeedsLogin(false);
       setCopied(false);
       setConfirming(false);
       paidHandled.current = false;
@@ -86,6 +90,7 @@ export function PaymentScreen({
     (async () => {
       setLoading(true);
       setError(null);
+      setNeedsLogin(false);
       try {
         const created = await createPixCharge(chargeInput);
         if (cancelled) return;
@@ -99,6 +104,7 @@ export function PaymentScreen({
             ? err.message
             : 'Não foi possível gerar o QR Code Pix.';
         setError(message);
+        setNeedsLogin(err instanceof PaymentError && err.code === 'AUTH');
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -108,8 +114,16 @@ export function PaymentScreen({
       cancelled = true;
       cleanup();
     };
+    // Regenera se frete/total mudarem (ex.: GPS recalculou depois do draftId).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, chargeInput?.orderDraftId]);
+  }, [
+    visible,
+    chargeInput?.orderDraftId,
+    chargeInput?.deliveryFeeOverride,
+    chargeInput?.subtotal,
+    chargeInput?.discount,
+    chargeInput?.itemUnits,
+  ]);
 
   function cleanup() {
     pollRef.current?.stop();
@@ -270,9 +284,22 @@ export function PaymentScreen({
                 <Ionicons name="cloud-offline-outline" size={48} color={theme.colors.error} />
                 <Text style={styles.errorTitle}>Pix com confirmação automática</Text>
                 <Text style={styles.errorText}>{error}</Text>
-                <TouchableOpacity style={styles.retryBtn} onPress={handleRetry} activeOpacity={0.85}>
-                  <Text style={styles.retryText}>Tentar novamente</Text>
-                </TouchableOpacity>
+                {needsLogin ? (
+                  <TouchableOpacity
+                    style={styles.retryBtn}
+                    onPress={() => {
+                      onClose();
+                      router.push(loginHref('/checkout') as any);
+                    }}
+                    activeOpacity={0.85}
+                  >
+                    <Text style={styles.retryText}>Entrar na conta</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <TouchableOpacity style={styles.retryBtn} onPress={handleRetry} activeOpacity={0.85}>
+                    <Text style={styles.retryText}>Tentar novamente</Text>
+                  </TouchableOpacity>
+                )}
               </View>
             )}
 
@@ -294,7 +321,14 @@ export function PaymentScreen({
               <>
                 <View style={styles.amountCard}>
                   <Text style={styles.amountLabel}>Total a pagar</Text>
-                  <Text style={styles.amountValue}>{formatPrice(charge.amount)}</Text>
+                  <Text style={styles.amountValue}>
+                    {formatPrice(
+                      !isSubscription &&
+                        Number(charge.split?.customerTotal) > 0
+                        ? Number(charge.split.customerTotal)
+                        : charge.amount
+                    )}
+                  </Text>
                   {charge.amount <= 0.01 && (
                     <Text style={styles.testAmountNote}>Modo teste · R$ 0,01</Text>
                   )}
@@ -391,34 +425,34 @@ export function PaymentScreen({
   );
 }
 
+/**
+ * Cliente vê só 2 linhas: comerciante (com taxa Peça Já embutida) + entregador.
+ * platformAmount / platformFee seguem no `charge.split` — nunca como linha na UI.
+ */
 function SplitBreakdown({ split }: { split: PaymentSplit }) {
+  const merchantShown = Math.max(
+    0,
+    Math.round(
+      (Number(split.merchantAmount) + Number(split.platformAmount || split.platformFee || 0)) *
+        100
+    ) / 100
+  );
+  const driverShown = Math.max(0, Number(split.driverAmount) || 0);
+
   return (
     <View style={styles.splitCard}>
-      <Text style={styles.splitTitle}>Divisão do pagamento (split)</Text>
-      <SplitRow
-        icon="phone-portrait-outline"
-        label="Taxa Peça Já (plataforma)"
-        value={formatPrice(split.platformAmount)}
-        tone="platform"
-      />
+      <Text style={styles.splitTitle}>Resumo do pagamento</Text>
       <SplitRow
         icon="storefront-outline"
         label="Comerciante"
-        value={formatPrice(split.merchantAmount)}
+        value={formatPrice(merchantShown)}
         tone="merchant"
       />
       <SplitRow
         icon="bicycle-outline"
         label="Entregador"
-        value={formatPrice(split.driverAmount)}
+        value={formatPrice(driverShown)}
         tone="driver"
-      />
-      <View style={styles.splitDivider} />
-      <SplitRow
-        icon="wallet-outline"
-        label="Total do cliente"
-        value={formatPrice(split.customerTotal)}
-        bold
       />
     </View>
   );

@@ -18,6 +18,7 @@ import {
   platformMe,
   platformRegister,
   platformSyncDriverApplication,
+  platformSyncPartnerApplication,
 } from '@/services/platformClient';
 
 export type PartnerRole = 'merchant' | 'driver';
@@ -276,7 +277,37 @@ export async function submitMerchantApplication(
 
   await saveAll([application, ...list]);
   await AsyncStorage.setItem(LAST_MERCHANT_KEY, application.id);
+  void pushMerchantApplicationToCloud(application);
   return { ok: true, application };
+}
+
+/** Espelha o cadastro do comerciante na API (e-mail Resend de boas-vindas / ativo). */
+async function pushMerchantApplicationToCloud(app: MerchantApplication): Promise<void> {
+  try {
+    await platformSyncPartnerApplication({
+      id: app.id,
+      role: 'merchant',
+      status: app.status,
+      name: app.ownerName || app.businessName,
+      email: app.email,
+      phone: app.phone,
+      businessName: app.businessName,
+      city: app.city,
+      document: app.document,
+      notes: app.notes,
+      createdAt: app.createdAt,
+      updatedAt: app.updatedAt,
+      raw: {
+        category: app.category,
+        address: app.address,
+        paymentStatus: app.paymentStatus,
+        termsStatus: app.termsStatus,
+        plan: app.plan,
+      },
+    });
+  } catch {
+    /* offline: cadastro local segue; e-mail quando a nuvem sincronizar */
+  }
 }
 
 export function hasAcceptedDriverTerms(app: DriverApplication): boolean {
@@ -464,10 +495,10 @@ export async function acceptDriverTerms(
   }
 ): Promise<DriverApplication | null> {
   if (!input.signerName.trim()) return null;
-  const current = await getApplicationById(id);
-  const keepApproved = current?.role === 'driver' && current.status === 'approved';
+  // Após o termo, libera o painel neste aparelho (piloto).
+  // O HQ ainda pode sincronizar/reprovar depois via nuvem.
   return patchDriver(id, {
-    status: keepApproved ? 'approved' : 'pending',
+    status: 'approved',
     termsStatus: 'accepted',
     termsVersion: DRIVER_TERMS_VERSION,
     termsAcceptedAt: new Date().toISOString(),
@@ -485,9 +516,27 @@ export async function getApplicationById(id: string): Promise<PartnerApplication
 }
 
 const LOCAL_TEST_MERCHANT_NAMES = new Set(['rap10x']);
+/** Lojas piloto liberadas sem cobrança (painel + testes de Pix-out). */
+const PILOT_GRANT_MERCHANT_NAMES = new Set(['jalapao', 'jalapão']);
+
+function normalizeMerchantNameKey(name: string | undefined): string {
+  return (name ?? '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
 
 function isLocalTestMerchantName(name: string | undefined): boolean {
-  return typeof __DEV__ !== 'undefined' && __DEV__ && LOCAL_TEST_MERCHANT_NAMES.has((name ?? '').trim().toLowerCase());
+  const key = normalizeMerchantNameKey(name);
+  if (PILOT_GRANT_MERCHANT_NAMES.has(key) || PILOT_GRANT_MERCHANT_NAMES.has((name ?? '').trim().toLowerCase())) {
+    return true;
+  }
+  return (
+    typeof __DEV__ !== 'undefined' &&
+    __DEV__ &&
+    LOCAL_TEST_MERCHANT_NAMES.has((name ?? '').trim().toLowerCase())
+  );
 }
 
 /** Libera loja de teste neste aparelho, sem cobrança no Mercado Pago. */
@@ -517,9 +566,8 @@ async function grantLocalTestMerchantAccess(
   return updated ?? app;
 }
 
-/** Marca Rap10x (e outras lojas de teste) como assinatura ativa, sem cobrar. */
+/** Marca Rap10x / Jalapão (piloto) como assinatura ativa, sem cobrança. */
 export async function grantLocalTestMerchants(): Promise<MerchantApplication | null> {
-  if (typeof __DEV__ === 'undefined' || !__DEV__) return null;
   const list = await loadAll();
   let unlocked: MerchantApplication | null = null;
   for (const app of list) {
@@ -775,35 +823,43 @@ export async function pullDriverStatusFromHq(
 ): Promise<DriverApplication> {
   if (found.termsStatus !== 'accepted') return found;
   try {
-    const token = await ensureDriverCloudToken(found);
-    if (!token) return found;
-    const res = await platformSyncDriverApplication(token, {
-      id: found.id,
-      name: found.name,
-      email: found.email,
-      phone: found.phone,
-      city: found.city,
-      document: found.document,
-      vehicle: found.vehicle,
-      termsStatus: found.termsStatus,
-    });
-    const remote = (res as { ok?: boolean; application?: { status?: string; id?: string } } | null)
-      ?.application;
-    const status = remote?.status;
-    if (!res?.ok || (status !== 'pending' && status !== 'approved' && status !== 'rejected')) {
-      return found;
-    }
-    if (found.status === status) return found;
-    const updated = await setPartnerStatus(found.id, status);
-    if (updated?.role === 'driver') {
-      await setDriverSession({
-        applicationId: found.id,
-        email: found.email,
-        loggedAt: new Date().toISOString(),
-      });
-      return updated;
-    }
-    return found;
+    const synced = await Promise.race([
+      (async () => {
+        const token = await ensureDriverCloudToken(found);
+        if (!token) return found;
+        const res = await platformSyncDriverApplication(token, {
+          id: found.id,
+          name: found.name,
+          email: found.email,
+          phone: found.phone,
+          city: found.city,
+          document: found.document,
+          vehicle: found.vehicle,
+          termsStatus: found.termsStatus,
+        });
+        const remote = (res as { ok?: boolean; application?: { status?: string; id?: string } } | null)
+          ?.application;
+        const status = remote?.status;
+        if (!res?.ok || (status !== 'pending' && status !== 'approved' && status !== 'rejected')) {
+          return found;
+        }
+        if (found.status === status) return found;
+        // Nunca rebaixa approved local só porque a nuvem ainda não refletiu.
+        if (found.status === 'approved' && status === 'pending') return found;
+        const updated = await setPartnerStatus(found.id, status);
+        if (updated?.role === 'driver') {
+          await setDriverSession({
+            applicationId: found.id,
+            email: found.email,
+            loggedAt: new Date().toISOString(),
+          });
+          return updated;
+        }
+        return found;
+      })(),
+      new Promise<DriverApplication>((resolve) => setTimeout(() => resolve(found), 5000)),
+    ]);
+    return synced;
   } catch {
     return found;
   }
@@ -953,8 +1009,13 @@ export async function acceptMerchantTerms(
 /** Libera painel só com assinatura vigente + termo. */
 async function maybeUnlockMerchant(app: MerchantApplication): Promise<MerchantApplication> {
   if (isMerchantSubscriptionActive(app) && app.termsStatus === 'accepted' && app.plan) {
+    const wasApproved = app.status === 'approved';
     const unlocked = await patchMerchant(app.id, { status: 'approved' });
-    return unlocked ?? { ...app, status: 'approved' };
+    const next = unlocked ?? { ...app, status: 'approved' as const };
+    if (!wasApproved && next.status === 'approved') {
+      void pushMerchantApplicationToCloud(next);
+    }
+    return next;
   }
   return app;
 }

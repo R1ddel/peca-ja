@@ -146,3 +146,64 @@ export function formatEta(meters: number): string {
   const m = minutes % 60;
   return m ? `${h} h ${m} min` : `${h} h`;
 }
+
+/**
+ * Centro + zoom para caber todos os pontos no retângulo do mapa.
+ */
+export function fitMapToPoints(
+  points: MapLatLng[],
+  width = 360,
+  height = 240,
+  padding = 0.28
+): { center: MapLatLng; zoom: number } {
+  const valid = points.filter(
+    (p) =>
+      Number.isFinite(p.latitude) &&
+      Number.isFinite(p.longitude) &&
+      Math.abs(p.latitude) <= 90 &&
+      Math.abs(p.longitude) <= 180
+  );
+  if (!valid.length) {
+    return { center: { latitude: -12.5, longitude: -41.57 }, zoom: 14 };
+  }
+  if (valid.length === 1) {
+    return { center: valid[0], zoom: 16 };
+  }
+
+  let minLat = valid[0].latitude;
+  let maxLat = valid[0].latitude;
+  let minLng = valid[0].longitude;
+  let maxLng = valid[0].longitude;
+  for (const p of valid) {
+    minLat = Math.min(minLat, p.latitude);
+    maxLat = Math.max(maxLat, p.latitude);
+    minLng = Math.min(minLng, p.longitude);
+    maxLng = Math.max(maxLng, p.longitude);
+  }
+
+  const center: MapLatLng = {
+    latitude: (minLat + maxLat) / 2,
+    longitude: (minLng + maxLng) / 2,
+  };
+
+  const pad = Math.max(0.05, padding);
+  const latSpan = Math.max(1e-5, (maxLat - minLat) * (1 + pad * 2));
+  const lngSpan = Math.max(1e-5, (maxLng - minLng) * (1 + pad * 2));
+
+  // Zoom baixo (até 3) p/ rotas longas: GPS longe da loja/cliente (ex.: outro estado → Mucugê).
+  let zoom = 17;
+  for (let z = 17; z >= 3; z--) {
+    const world = latLngToWorld(center.latitude, center.longitude, z);
+    const top = latLngToWorld(center.latitude + latSpan / 2, center.longitude, z);
+    const right = latLngToWorld(center.latitude, center.longitude + lngSpan / 2, z);
+    const hPx = Math.abs(top.y - world.y) * 256 * 2;
+    const wPx = Math.abs(right.x - world.x) * 256 * 2;
+    if (hPx <= height * 0.92 && wPx <= width * 0.92) {
+      zoom = z;
+      break;
+    }
+    zoom = z;
+  }
+
+  return { center, zoom };
+}

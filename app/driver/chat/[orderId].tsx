@@ -20,6 +20,7 @@ import {
   ChatMessage,
   chatFingerprint,
   ensureWelcomeMessages,
+  isOrderChatLive,
   loadChat,
   markDriverThreadRead,
   sendDriverMessage,
@@ -112,14 +113,21 @@ export default function DriverOrderChatScreen() {
     return () => clearInterval(t);
   }, [orderId, applyList]);
 
+  const chatLive = !!order && isOrderChatLive(order.status);
+
   async function handleSend() {
-    if (!orderId || !order || sending) return;
+    if (!orderId || !order || sending || !chatLive) return;
     const body = text.trim();
     if (!body) return;
     setSending(true);
     setText('');
     try {
-      const next = await sendDriverMessage({ orderId, peer: 'driver', text: body });
+      const next = await sendDriverMessage({
+        orderId,
+        peer: 'driver',
+        text: body,
+        orderStatus: order.status,
+      });
       applyList(next);
     } finally {
       setSending(false);
@@ -194,26 +202,34 @@ export default function DriverOrderChatScreen() {
           />
         )}
 
-        <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 10) }]}>
-          <TextInput
-            style={styles.input}
-            value={text}
-            onChangeText={setText}
-            placeholder="Responda o cliente ou a loja..."
-            placeholderTextColor={theme.colors.textMuted}
-            multiline
-            maxLength={500}
-            editable={!sending && order.status !== 'cancelado'}
-          />
-          <TouchableOpacity
-            style={[styles.sendBtn, (!text.trim() || sending) && styles.sendBtnDisabled]}
-            onPress={() => void handleSend()}
-            disabled={!text.trim() || sending || order.status === 'cancelado'}
-            activeOpacity={0.85}
-          >
-            <Ionicons name="send" size={18} color="#fff" />
-          </TouchableOpacity>
-        </View>
+        {chatLive ? (
+          <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+            <TextInput
+              style={styles.input}
+              value={text}
+              onChangeText={setText}
+              placeholder="Responda o cliente ou a loja..."
+              placeholderTextColor={theme.colors.textMuted}
+              multiline
+              maxLength={500}
+              editable={!sending}
+            />
+            <TouchableOpacity
+              style={[styles.sendBtn, (!text.trim() || sending) && styles.sendBtnDisabled]}
+              onPress={() => void handleSend()}
+              disabled={!text.trim() || sending}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="send" size={18} color="#fff" />
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <View style={[styles.composerClosed, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+            <Text style={styles.composerClosedText}>
+              Pedido finalizado · chat encerrado. Histórico só para consulta.
+            </Text>
+          </View>
+        )}
       </KeyboardAvoid>
     </MobileShell>
   );
@@ -247,6 +263,18 @@ const styles = StyleSheet.create({
     color: theme.colors.text,
   },
   peerSub: { fontSize: theme.fontSize.xs, color: theme.colors.textMuted, marginTop: 1 },
+  composerClosed: {
+    paddingHorizontal: theme.spacing.md,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.borderLight,
+    backgroundColor: theme.colors.surface,
+  },
+  composerClosedText: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.textMuted,
+    textAlign: 'center',
+  },
   loading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   list: { padding: theme.spacing.md, paddingBottom: theme.spacing.lg, gap: 8 },
   systemRow: { alignItems: 'center', marginVertical: 6 },

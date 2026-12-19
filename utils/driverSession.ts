@@ -103,6 +103,7 @@ export async function wipeAllDriverLocalData(): Promise<{ removed: number }> {
     REMEMBER_KEY,
     ONLINE_KEY,
     WALLET_KEY,
+    '@pecaja_saved_login_driver_v1',
   ]);
 
   try {

@@ -8,7 +8,6 @@ import {
   Platform,
   ScrollView,
   Alert,
-  Switch,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
@@ -16,6 +15,7 @@ import { BackHeader } from '@/components/BackHeader';
 import { Button } from '@/components/Button';
 import { Input } from '@/components/Input';
 import { MobileShell } from '@/components/MobileShell';
+import { SaveLoginToggle } from '@/components/SaveLoginToggle';
 import { useAuth } from '@/context/AuthContext';
 import {
   driverOnboardingGate,
@@ -25,10 +25,9 @@ import {
   setDriverSession,
   maybeForceWipeDriverData,
   wipeAllDriverLocalData,
-  getRememberedDriverLogin,
-  setRememberedDriverLogin,
   clearRememberedDriverLogin,
 } from '@/utils/driverSession';
+import { clearSavedLogin, getSavedLogin, saveLogin } from '@/utils/savedLogin';
 import { theme } from '@/constants/theme';
 
 const ACCENT = '#7C3AED';
@@ -56,10 +55,23 @@ export default function DriverLoginScreen() {
         return;
       }
 
-      const saved = await getRememberedDriverLogin();
-      if (saved) {
+      const saved = await getSavedLogin('driver');
+      if (saved?.email) {
         setEmail(saved.email);
+        setPassword(saved.password || '');
         setRememberLogin(true);
+        return;
+      }
+      // Migração: e-mail antigo (sem senha) do remember v1
+      try {
+        const { getRememberedDriverLogin } = await import('@/utils/driverSession');
+        const legacy = await getRememberedDriverLogin();
+        if (legacy?.email) {
+          setEmail(legacy.email);
+          setRememberLogin(true);
+        }
+      } catch {
+        /* ignore */
       }
     })();
   }, []);
@@ -74,15 +86,19 @@ export default function DriverLoginScreen() {
         return;
       }
 
-      const auth = await login(email.trim().toLowerCase(), password);
-      if (!auth.success) {
-        await register({
-          name: result.application.name,
-          email: result.application.email,
-          phone: result.application.phone,
-          password,
-          address: result.application.city || 'A informar',
-        });
+      try {
+        const auth = await login(email.trim().toLowerCase(), password);
+        if (!auth.success) {
+          await register({
+            name: result.application.name,
+            email: result.application.email,
+            phone: result.application.phone,
+            password,
+            address: result.application.city || 'A informar',
+          });
+        }
+      } catch {
+        // Login do app cliente é auxiliar; o painel depende da sessão do entregador.
       }
 
       await setDriverSession({
@@ -92,8 +108,10 @@ export default function DriverLoginScreen() {
       });
 
       if (rememberLogin) {
-        await setRememberedDriverLogin(result.application.email);
+        await saveLogin('driver', result.application.email, password);
+        await clearRememberedDriverLogin();
       } else {
+        await clearSavedLogin('driver');
         await clearRememberedDriverLogin();
       }
 
@@ -106,6 +124,12 @@ export default function DriverLoginScreen() {
         return;
       }
       router.replace('/driver' as any);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Não foi possível entrar. Confira e-mail/senha e tente de novo.';
+      setError(msg);
     } finally {
       setLoading(false);
     }
@@ -123,6 +147,7 @@ export default function DriverLoginScreen() {
           onPress: () => {
             void (async () => {
               const { removed } = await wipeAllDriverLocalData();
+              await clearSavedLogin('driver');
               setPassword('');
               setRememberLogin(false);
               setWipedNote(
@@ -189,24 +214,7 @@ export default function DriverLoginScreen() {
             secureTextEntry
           />
 
-          <TouchableOpacity
-            style={styles.rememberRow}
-            activeOpacity={0.85}
-            onPress={() => setRememberLogin((v) => !v)}
-          >
-            <View style={{ flex: 1 }}>
-              <Text style={styles.rememberTitle}>Lembrar meu e-mail neste celular</Text>
-              <Text style={styles.rememberHint}>
-                A senha não fica salva. Na próxima vez só o e-mail volta preenchido.
-              </Text>
-            </View>
-            <Switch
-              value={rememberLogin}
-              onValueChange={setRememberLogin}
-              trackColor={{ false: '#CBD5E1', true: '#C4B5FD' }}
-              thumbColor={rememberLogin ? ACCENT : '#f4f4f5'}
-            />
-          </TouchableOpacity>
+          <SaveLoginToggle checked={rememberLogin} onChange={setRememberLogin} />
 
           <Button title="Entrar" onPress={() => void handleLogin()} loading={loading} size="lg" />
 
@@ -269,29 +277,6 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   errorText: { flex: 1, color: theme.colors.error, fontSize: 13 },
-  rememberRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: theme.colors.surface,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: theme.colors.border,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    marginBottom: 14,
-  },
-  rememberTitle: {
-    fontWeight: '700',
-    color: theme.colors.text,
-    fontSize: 14,
-  },
-  rememberHint: {
-    color: theme.colors.textMuted,
-    fontSize: 12,
-    marginTop: 2,
-    lineHeight: 16,
-  },
   registerBtn: {
     flexDirection: 'row',
     alignItems: 'center',

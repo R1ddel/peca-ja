@@ -4,6 +4,7 @@
 import type { ConductReport, Order } from '@/types';
 import {
   applyDispatchPatches,
+  canDriverClaimRide,
   computeFairDispatchPatchesSync,
   countDeliveriesToday,
   driverHasActiveJob,
@@ -19,6 +20,7 @@ import {
   withFleetLock,
 } from '@/services/fleetStore';
 import { newSessionToken, tokensMatch } from '@/services/platformCrypto';
+import { supportPinMatches } from '@/services/supportPin';
 
 const ONLINE_TTL_MS = 90_000;
 
@@ -27,24 +29,25 @@ export function sanitizeOrderForFleet(
   viewerFleetId?: string | null
 ): Order {
   const assigned =
-    viewerFleetId &&
+    !!viewerFleetId &&
     (order.driverId === viewerFleetId || order.offeredToDriverId === viewerFleetId);
-  if (!assigned) {
-    const {
-      pickupCode: _p,
-      deliveryCode: _d,
-      customerPhone: _c,
-      ...rest
-    } = order as Order & {
-      pickupCode?: string;
-      deliveryCode?: string;
-      customerPhone?: string;
-    };
-    return rest as Order;
+
+  // Código de RETIRADA sempre viaja no sync (loja e motoboy precisam do mesmo).
+  // Só escondemos o código do CLIENTE e o telefone quando não for o designado.
+  if (assigned) {
+    const { deliveryCode: _delivery, ...forDriver } = order;
+    return forDriver;
   }
-  // O motoboy mostra o código de retirada na loja. O código do cliente fica só com o cliente.
-  const { deliveryCode: _delivery, ...forDriver } = order;
-  return forDriver;
+
+  const {
+    deliveryCode: _d,
+    customerPhone: _c,
+    ...rest
+  } = order as Order & {
+    deliveryCode?: string;
+    customerPhone?: string;
+  };
+  return rest as Order;
 }
 
 export function publicDriversMap(
@@ -77,6 +80,15 @@ function isMockFleetDriverId(driverId?: string | null): boolean {
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function driverIsOnlineNow(
+  driver: FleetDriverPresence | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!driver || driver.blocked || !driver.online) return false;
+  const age = nowMs - +new Date(driver.lastSeenAt || 0);
+  return age <= ONLINE_TTL_MS;
 }
 
 function onlineDrivers(
@@ -317,20 +329,24 @@ export async function fleetClaim(input: {
   | { ok: false; error: string; state: FleetState }
 > {
   return withFleetLock(async (state) => {
-    const current = state.orders.find((o) => o.id === input.orderId);
-    if (!current) {
-      return { ok: false, error: 'Pedido não encontrado na frota.', state };
+    let opened = runDispatch(state);
+    if (opened !== state) {
+      opened = await saveFleetState(opened);
     }
-    const driver = state.drivers[input.fleetId];
+    const current = opened.orders.find((o) => o.id === input.orderId);
+    if (!current) {
+      return { ok: false, error: 'Pedido não encontrado na frota.', state: opened };
+    }
+    const driver = opened.drivers[input.fleetId];
     if (driver?.blocked) {
       return {
         ok: false,
         error: driver.blockedReason || 'Conta bloqueada pelo suporte.',
-        state,
+        state: opened,
       };
     }
     if (current.status === 'cancelado' || current.status === 'entregue') {
-      return { ok: false, error: 'Pedido não está disponível.', state };
+      return { ok: false, error: 'Pedido não está disponível.', state: opened };
     }
     if (
       current.driverId &&
@@ -340,27 +356,28 @@ export async function fleetClaim(input: {
       return {
         ok: false,
         error: 'Outro entregador já aceitou esta corrida.',
-        state,
+        state: opened,
       };
     }
     if (current.driverId === input.fleetId) {
-      return { ok: true, order: current, state };
+      return { ok: true, order: current, state: opened };
     }
-    if (
-      !isOfferActive(current) ||
-      current.offeredToDriverId !== input.fleetId
-    ) {
+    if (!driverIsOnlineNow(driver)) {
       return {
         ok: false,
-        error: 'Esta oferta não é mais sua ou expirou. Aguarde a próxima.',
-        state,
+        error: 'Fique online no painel para aceitar corridas.',
+        state: opened,
       };
     }
-    if (driverHasActiveJob(state.orders, input.fleetId)) {
+    const allowed = canDriverClaimRide(current, input.fleetId, driver?.city ?? null);
+    if (!allowed.ok) {
+      return { ok: false, error: allowed.error, state: opened };
+    }
+    if (driverHasActiveJob(opened.orders, input.fleetId)) {
       return {
         ok: false,
         error: 'Você já tem uma corrida ativa. Finalize antes de aceitar outra.',
-        state,
+        state: opened,
       };
     }
 
@@ -374,12 +391,13 @@ export async function fleetClaim(input: {
       driverVehicle: input.vehicle?.trim() || null,
       offeredToDriverId: null,
       offerExpiresAt: null,
+      offerOpenAt: null,
       offerDeclinedBy: [],
       updatedAt: nowIso(),
     };
     let next: FleetState = {
-      ...state,
-      orders: state.orders.map((o) => (o.id === input.orderId ? nextOrder : o)),
+      ...opened,
+      orders: opened.orders.map((o) => (o.id === input.orderId ? nextOrder : o)),
     };
     next = runDispatch(next);
     const saved = await saveFleetState(next);
@@ -409,6 +427,7 @@ export async function fleetDecline(input: {
       ...current,
       offeredToDriverId: null,
       offerExpiresAt: null,
+      offerOpenAt: nowIso(),
       offerDeclinedBy: declined,
       updatedAt: nowIso(),
     };
@@ -455,6 +474,7 @@ export async function fleetRelease(input: {
       driverPhone: null,
       offeredToDriverId: null,
       offerExpiresAt: null,
+      offerOpenAt: null,
       offerDeclinedBy: [],
       updatedAt: nowIso(),
     };
@@ -486,8 +506,7 @@ export async function fleetAdmin(input: {
   reportId?: string;
   status?: ConductReport['status'];
 }): Promise<{ ok: true; state: FleetState } | { ok: false; error: string }> {
-  const expected = process.env.SUPPORT_PIN?.trim();
-  const pinOk = !!(expected && input.pin && input.pin === expected);
+  const pinOk = supportPinMatches(input.pin);
 
   let staffOk = false;
   if (!pinOk && input.token) {
@@ -563,6 +582,7 @@ export async function fleetAdmin(input: {
             ...o,
             offeredToDriverId: null,
             offerExpiresAt: null,
+            offerOpenAt: null,
             updatedAt: nowIso(),
           };
         }
@@ -579,6 +599,7 @@ export async function fleetAdmin(input: {
             driverPhone: null,
             offeredToDriverId: null,
             offerExpiresAt: null,
+            offerOpenAt: null,
             offerDeclinedBy: [],
             updatedAt: nowIso(),
           };
