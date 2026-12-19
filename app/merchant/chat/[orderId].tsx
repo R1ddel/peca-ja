@@ -25,6 +25,7 @@ import {
   ensureWelcomeMessages,
   isOrderChatLive,
   loadChat,
+  orderHasAssignedDriver,
   markMerchantThreadRead,
   resolveChatPeer,
   sendMerchantMessage,
@@ -109,6 +110,12 @@ export default function MerchantOrderChatScreen() {
       return;
     }
     setLoading(true);
+    if (peer === 'driver' && !orderHasAssignedDriver(order)) {
+      const list = await loadChat(orderId, peer);
+      applyList(list);
+      setLoading(false);
+      return;
+    }
     const list = await ensureWelcomeMessages({
       orderId,
       peer,
@@ -142,7 +149,9 @@ export default function MerchantOrderChatScreen() {
     return () => clearInterval(t);
   }, [orderId, peer, applyList]);
 
-  const chatLive = !!order && isOrderChatLive(order.status);
+  const driverAssigned = !!order && orderHasAssignedDriver(order);
+  const chatLive =
+    !!order && isOrderChatLive(order.status) && (peer !== 'driver' || driverAssigned);
 
   async function handleSend(raw?: string) {
     if (!orderId || !order || sending || !chatLive) return;
@@ -296,7 +305,9 @@ export default function MerchantOrderChatScreen() {
         ) : (
           <View style={[styles.composerClosed, { paddingBottom: Math.max(insets.bottom, 10) }]}>
             <Text style={styles.composerClosedText}>
-              Pedido finalizado · chat encerrado. Histórico salvo para consulta.
+              {peer === 'driver' && !driverAssigned
+                ? 'Chat do motoboy fechado · nenhum entregador neste pedido.'
+                : 'Pedido finalizado · chat encerrado. Histórico salvo para consulta.'}
             </Text>
           </View>
         )}

@@ -679,7 +679,7 @@ function threadMsgs(
  * Mensagens do cliente ou entregador ainda não vistas pelo comércio
  * (chat loja↔cliente e chat da entrega).
  */
-function orderHasAssignedDriver(order: {
+export function orderHasAssignedDriver(order: {
   driverId?: string | null;
   driverName?: string | null;
 }): boolean {
@@ -808,7 +808,8 @@ export async function listMerchantThreads(
       orderStatus: order.status,
     });
 
-    if (hasDriverThread) {
+    // Sem motoboy atribuído o chat da entrega fica fechado, mesmo se sobrou mensagem antiga.
+    if (orderHasAssignedDriver(order)) {
       threads.push({
         orderId: order.id,
         peer: 'driver',
