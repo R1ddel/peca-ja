@@ -28,6 +28,7 @@ import {
   DRIVER_OFFER_SECONDS,
   driverCanTakeCity,
   getOfferForDriver,
+  listBroadcastJobs,
   offerSecondsLeft,
   queueWaitingCount,
 } from '@/utils/driverDispatch';
@@ -72,6 +73,10 @@ export default function DriverJobsScreen() {
     () =>
       fleetId && ready ? getOfferForDriver(orders, fleetId, nowMs, driverCity ?? '') : null,
     [orders, fleetId, nowMs, driverCity, ready]
+  );
+  const openJobs = useMemo(
+    () => (ready ? listBroadcastJobs(orders, driverCity ?? '', nowMs) : []),
+    [orders, driverCity, nowMs, ready]
   );
   const secondsLeft = offer ? offerSecondsLeft(offer, nowMs) : 0;
   const waiting = queueWaitingCount(
@@ -139,10 +144,10 @@ export default function DriverJobsScreen() {
       return () => clearInterval(poll);
     }, [runFairDispatch])
   );
-  async function confirmAccept() {
-    if (!fleetId || !offer) return;
+  async function confirmAccept(orderId: string) {
+    if (!fleetId) return;
     setBusy(true);
-    const res = await assignDriverToOrder(offer.id, {
+    const res = await assignDriverToOrder(orderId, {
       id: fleetId,
       name: driverName,
       phone: driverPhone,
@@ -175,7 +180,7 @@ export default function DriverJobsScreen() {
       return;
     }
     if (Platform.OS === 'web') {
-      void confirmAccept();
+      void confirmAccept(offer.id);
       return;
     }
     Alert.alert(
@@ -183,14 +188,41 @@ export default function DriverJobsScreen() {
       `${offer.businessName}\nFrete ${formatPrice(driverEarningsOf(offer))}\n${offer.address}`,
       [
         { text: 'Cancelar', style: 'cancel' },
-        { text: 'Aceitar', onPress: () => void confirmAccept() },
+        { text: 'Aceitar', onPress: () => void confirmAccept(offer.id) },
+      ]
+    );
+  }
+
+  function acceptOpenJob(job: (typeof openJobs)[number]) {
+    if (!fleetId) return;
+    if (!online) {
+      Alert.alert('Offline', 'Ligue o online no painel para aceitar corridas.');
+      return;
+    }
+    if (hasActive) {
+      Alert.alert(
+        'Corrida ativa',
+        'Finalize a entrega atual antes de aceitar outra.'
+      );
+      return;
+    }
+    if (Platform.OS === 'web') {
+      void confirmAccept(job.id);
+      return;
+    }
+    Alert.alert(
+      'Aceitar corrida',
+      `${job.businessName}\nFrete ${formatPrice(driverEarningsOf(job))}\n${job.address}`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        { text: 'Aceitar', onPress: () => void confirmAccept(job.id) },
       ]
     );
   }
 
   function declineOffer() {
     if (!fleetId || !offer) return;
-    Alert.alert('Recusar oferta', 'Este pedido vai para outro motoboy.', [
+    Alert.alert('Recusar oferta', 'Esta corrida abre para os motoboys da cidade.', [
       { text: 'Voltar', style: 'cancel' },
       {
         text: 'Recusar',
@@ -242,8 +274,8 @@ export default function DriverJobsScreen() {
         <View style={styles.hero}>
           <Ionicons name="sparkles" size={22} color="#fff" />
           <Text style={styles.heroText}>
-            Fila justa: 1 oferta por vez · {DRIVER_OFFER_SECONDS}s · prioridade
-            pra quem fez menos entregas hoje
+            {DRIVER_OFFER_SECONDS}s exclusivos para o primeiro motoboy. Se não
+            aceitar, a corrida abre para a cidade e quem pegar primeiro fica.
             {fleetOnline ? ' · frota compartilhada OK' : ' · modo local (sem frota)'}
           </Text>
         </View>
@@ -327,7 +359,7 @@ export default function DriverJobsScreen() {
               <Text style={styles.detailLink}>Ver detalhes</Text>
             </TouchableOpacity>
           </View>
-        ) : (
+        ) : openJobs.length === 0 ? (
           <View style={styles.empty}>
             <Ionicons name="time-outline" size={40} color={theme.colors.textMuted} />
             <Text style={styles.emptyTitle}>
@@ -336,10 +368,35 @@ export default function DriverJobsScreen() {
             <Text style={styles.emptyText}>
               {waiting > 0
                 ? `${waiting} pedido(s) na fila — o sistema oferece em ordem justa.`
-                : 'Quando a loja marcar pronto, a oferta chega só pra você (ou pro próximo da fila).'}
+                : 'Quando a loja marcar pronto, o primeiro motoboy tem 45s. Se não aceitar, a corrida abre para a cidade.'}
             </Text>
           </View>
-        )}
+        ) : null}
+
+        {openJobs.length > 0 && !hasActive ? (
+          <View style={styles.openBlock}>
+            <Text style={styles.openTitle}>Abertas para a cidade</Text>
+            <Text style={styles.openHint}>
+              A oferta exclusiva acabou. Quem aceitar primeiro pega a corrida.
+            </Text>
+            {openJobs.map((job) => (
+              <View key={job.id} style={styles.openCard}>
+                <Text style={styles.title}>{job.businessName}</Text>
+                <Text style={styles.meta}>
+                  Pronto na cozinha · {formatWaitLabel(job.kitchenReadyAt || job.createdAt)}
+                </Text>
+                <Text style={styles.addr}>{job.address}</Text>
+                <Text style={styles.pay}>Frete {formatPrice(driverEarningsOf(job))}</Text>
+                <Button
+                  title="Aceitar"
+                  onPress={() => acceptOpenJob(job)}
+                  loading={busy}
+                  size="md"
+                />
+              </View>
+            ))}
+          </View>
+        ) : null}
 
         {waiting > 0 && offer ? (
           <Text style={styles.queueHint}>
@@ -475,6 +532,17 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     color: theme.colors.textMuted,
     fontSize: 12,
+  },
+  openBlock: { gap: 10 },
+  openTitle: { fontWeight: '800', fontSize: 16, color: theme.colors.text },
+  openHint: { color: theme.colors.textMuted, fontSize: 13, lineHeight: 18 },
+  openCard: {
+    backgroundColor: theme.colors.surface,
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    gap: 8,
   },
   seedBtn: {
     marginTop: 8,

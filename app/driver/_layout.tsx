@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   View,
   StyleSheet,
@@ -10,14 +10,17 @@ import {
 import { Stack, useFocusEffect, usePathname, router } from 'expo-router';
 import { theme } from '@/constants/theme';
 import { DriverChatWatcher } from '@/components/DriverChatWatcher';
+import { DriverStatusWatcher } from '@/components/DriverStatusWatcher';
 import { getDriverSession } from '@/utils/driverSession';
+import { registerExpoPushToken } from '@/services/expoPushToken';
 
 function isPublicDriverPath(pathname?: string | null) {
   const path = pathname || '';
   return (
     path.includes('/driver/login') ||
     path.includes('/driver/register') ||
-    path.includes('/driver/terms')
+    path.includes('/driver/terms') ||
+    path.includes('/driver/route-demo')
   );
 }
 
@@ -39,6 +42,11 @@ export default function DriverLayout() {
   const publicPath = isPublicDriverPath(pathname);
   const [ready, setReady] = useState(false);
   const [authed, setAuthed] = useState(false);
+
+  useEffect(() => {
+    if (publicPath) return;
+    void registerExpoPushToken();
+  }, [publicPath]);
 
   useFocusEffect(
     useCallback(() => {
@@ -106,7 +114,12 @@ export default function DriverLayout() {
 
   return (
     <View style={styles.root}>
-      {!publicPath ? <DriverChatWatcher /> : null}
+      {!publicPath ? (
+        <>
+          <DriverChatWatcher />
+          <DriverStatusWatcher />
+        </>
+      ) : null}
       <Stack screenOptions={stackScreenOptions} />
     </View>
   );

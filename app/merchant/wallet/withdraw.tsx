@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -6,9 +6,10 @@ import {
   TextInput,
   TouchableOpacity,
   Alert,
+  ActivityIndicator,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect, router } from 'expo-router';
+import { useFocusEffect, router, useLocalSearchParams } from 'expo-router';
 import { BackHeader } from '@/components/BackHeader';
 import { KeyboardScreen } from '@/components/KeyboardScreen';
 import { MobileShell } from '@/components/MobileShell';
@@ -17,9 +18,12 @@ import { resolveOperatorMerchantContext } from '@/utils/merchantStores';
 import { getStaffSession, staffCan } from '@/utils/merchantTeam';
 import {
   MerchantWallet,
+  PixKeyType,
   WALLET_MIN_WITHDRAW,
   canRequestWithdraw,
   getWallet,
+  peekMerchantWallet,
+  rememberMerchantLedgerBalance,
   withdrawableBalance,
   findWalletEntry,
   resolvePixDocument,
@@ -31,10 +35,41 @@ import { getPlatformToken } from '@/services/platformSession';
 import { formatPrice } from '@/data/businesses';
 import { theme } from '@/constants/theme';
 
+function walletFromRouteParams(p: Record<string, string | string[] | undefined>): MerchantWallet | null {
+  const businessId = String(p.businessId || '');
+  const applicationId = String(p.applicationId || '');
+  const pixKey = String(p.pixKey || '').trim();
+  const pixKeyType = String(p.pixKeyType || '').trim() as PixKeyType;
+  if (!businessId) return null;
+  const cached = peekMerchantWallet(businessId);
+  if (cached?.pixKey) return cached;
+  if (!pixKey || !pixKeyType) return cached;
+  return {
+    businessId,
+    applicationId: applicationId || cached?.applicationId || '',
+    pixKey,
+    pixKeyType,
+    pixHolderName: String(p.pixHolderName || cached?.pixHolderName || '') || null,
+    pixDocument: String(p.pixDocument || cached?.pixDocument || '') || null,
+    entries: cached?.entries ?? [],
+    updatedAt: cached?.updatedAt || new Date().toISOString(),
+  };
+}
+
+/** Inteiro = reais (1 → R$ 1; 500 → R$ 500). Vírgula ou ponto só se houver centavos. */
 function parseBrl(raw: string): number {
-  const t = raw.trim().replace(/\s/g, '');
+  let t = raw.trim().replace(/\s/g, '').replace(/R\$/gi, '');
   if (!t) return NaN;
-  if (t.includes(',')) return Number(t.replace(/\./g, '').replace(',', '.'));
+  // "1.234,56" ou "5,00"
+  if (t.includes(',')) {
+    return Number(t.replace(/\./g, '').replace(',', '.'));
+  }
+  // "5.50" decimal com ponto
+  if (/^\d+\.\d{1,2}$/.test(t)) return Number(t);
+  // "1.000" milhar BR
+  if (/^\d{1,3}(\.\d{3})+$/.test(t)) return Number(t.replace(/\./g, ''));
+  // "500" → 500 reais
+  if (/^\d+$/.test(t)) return Number(t);
   return Number(t);
 }
 
@@ -44,13 +79,19 @@ function sleep(ms: number) {
 
 export default function MerchantWithdrawScreen() {
   const { user } = useAuth();
-  const [wallet, setWallet] = useState<MerchantWallet | null>(null);
-  const [ledgerBalance, setLedgerBalance] = useState<number | null>(null);
-  const [appId, setAppId] = useState<string | null>(null);
-  const [businessId, setBusinessId] = useState<string | null>(null);
+  const params = useLocalSearchParams();
+  const seeded = useMemo(() => walletFromRouteParams(params as any), [params]);
+  const [wallet, setWallet] = useState<MerchantWallet | null>(seeded);
+  const [ledgerBalance, setLedgerBalance] = useState<number | null>(() => {
+    const hint = Number(String(params.balanceHint || ''));
+    return Number.isFinite(hint) ? hint : null;
+  });
+  const [appId, setAppId] = useState<string | null>(seeded?.applicationId || null);
+  const [businessId, setBusinessId] = useState<string | null>(seeded?.businessId || null);
   const [amountStr, setAmountStr] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [allowed, setAllowed] = useState(false);
+  const [allowed, setAllowed] = useState(true);
+  const [booted, setBooted] = useState(() => !!(seeded?.pixKey && seeded?.pixKeyType));
 
   const refresh = useCallback(async () => {
     const sess = await getStaffSession();
@@ -60,24 +101,30 @@ export default function MerchantWithdrawScreen() {
       Alert.alert('Saque', 'Só dono ou gerente podem sacar.', [
         { text: 'Voltar', onPress: () => router.replace('/merchant/wallet' as any) },
       ]);
+      setBooted(true);
       return;
     }
 
     const { app, shop } = await resolveOperatorMerchantContext(user?.email);
-    if (!app || !shop) return;
+    if (!app || !shop) {
+      setBooted(true);
+      return;
+    }
     setAppId(app.id);
     setBusinessId(shop.businessId);
-    setWallet(await getWallet(shop.businessId));
+    // Storage local primeiro (bloqueante) — chave Pix no destino sem esperar nuvem.
+    const local = await getWallet(shop.businessId);
+    if (local) setWallet(local);
+    setBooted(true);
+
     const token = await getPlatformToken();
     if (token) {
       const led = await platformLedgerList('merchant', shop.businessId, token);
       if (led && led.ok && typeof (led as any).balance === 'number') {
-        setLedgerBalance(Number((led as any).balance));
-      } else {
-        setLedgerBalance(null);
+        const cloud = Number((led as any).balance);
+        rememberMerchantLedgerBalance(shop.businessId, cloud);
+        setLedgerBalance(cloud);
       }
-    } else {
-      setLedgerBalance(null);
     }
   }, [user?.email]);
 
@@ -91,7 +138,9 @@ export default function MerchantWithdrawScreen() {
   const document = resolvePixDocument(wallet);
 
   function fillAll() {
-    setAmountStr(balance.toFixed(2).replace('.', ','));
+    // Inteiro quando não há centavos
+    const cents = Math.round(balance * 100) % 100;
+    setAmountStr(cents === 0 ? String(Math.round(balance)) : balance.toFixed(2).replace('.', ','));
   }
 
   async function submit() {
@@ -99,8 +148,23 @@ export default function MerchantWithdrawScreen() {
       Alert.alert('Saque', 'Só dono ou gerente podem sacar.');
       return;
     }
-    if (!businessId || !appId || !wallet?.pixKey || !wallet.pixKeyType) return;
-    if (!document) {
+    // Relê carteira fresca (chave Pix) antes de validar.
+    const fresh =
+      businessId != null ? (await getWallet(businessId)) ?? wallet : wallet;
+    if (fresh) setWallet(fresh);
+    if (!businessId || !appId) {
+      Alert.alert('Saque', 'Loja não encontrada. Volte e abra a carteira de novo.');
+      return;
+    }
+    if (!fresh?.pixKey || !fresh.pixKeyType) {
+      Alert.alert('Chave Pix', 'Cadastre sua chave Pix antes de sacar.', [
+        { text: 'Cadastrar', onPress: () => router.push('/merchant/wallet/pix' as any) },
+        { text: 'OK', style: 'cancel' },
+      ]);
+      return;
+    }
+    const doc = resolvePixDocument(fresh);
+    if (!doc) {
       Alert.alert('Saque', 'Cadastre o CPF/CNPJ do titular na chave Pix.', [
         { text: 'Abrir Pix', onPress: () => router.push('/merchant/wallet/pix' as any) },
         { text: 'OK', style: 'cancel' },
@@ -108,7 +172,19 @@ export default function MerchantWithdrawScreen() {
       return;
     }
     const amount = parseBrl(amountStr);
-    const check = canRequestWithdraw(wallet, amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      Alert.alert('Saque', 'Informe um valor válido. Ex.: 50 ou 50,00');
+      return;
+    }
+    const available = withdrawableBalance(fresh, ledgerBalance);
+    if (amount > available + 1e-9) {
+      Alert.alert(
+        'Saldo insuficiente',
+        `Você pediu ${formatPrice(amount)}, mas só tem ${formatPrice(available)} disponível. Não geramos o Pix.`
+      );
+      return;
+    }
+    const check = canRequestWithdraw(fresh, amount, { available });
     if (!check.ok) {
       Alert.alert('Saque', check.error);
       return;
@@ -116,7 +192,7 @@ export default function MerchantWithdrawScreen() {
 
     Alert.alert(
       'Confirmar saque',
-      `Enviar ${formatPrice(amount)} via Pix para ${pixKeyTypeLabel(wallet.pixKeyType)} ${wallet.pixKey}?`,
+      `Enviar ${formatPrice(amount)} via Pix para ${pixKeyTypeLabel(fresh.pixKeyType)} ${fresh.pixKey}?`,
       [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -129,10 +205,10 @@ export default function MerchantWithdrawScreen() {
                   businessId,
                   applicationId: appId,
                   amount,
-                  pixKey: wallet.pixKey!,
-                  pixKeyType: wallet.pixKeyType!,
-                  holderName: wallet.pixHolderName || 'Titular Pix',
-                  document,
+                  pixKey: fresh.pixKey!,
+                  pixKeyType: fresh.pixKeyType!,
+                  holderName: fresh.pixHolderName || 'Titular Pix',
+                  document: doc,
                 });
                 setWallet(next);
 
@@ -181,7 +257,7 @@ export default function MerchantWithdrawScreen() {
                     api.simulated ? 'Pix simulado' : 'Pix enviado',
                     api.simulated
                       ? `${formatPrice(amount)} liquidado em modo simulação (MP_PAYOUT_MODE=simulate).`
-                      : `${formatPrice(amount)} enviado via Mercado Pago para ${pixKeyTypeLabel(wallet.pixKeyType!)} ${wallet.pixKey}.`,
+                      : `${formatPrice(amount)} enviado via Mercado Pago para ${pixKeyTypeLabel(fresh.pixKeyType!)} ${fresh.pixKey}.`,
                     [
                       {
                         text: 'Ver comprovante',
@@ -222,6 +298,18 @@ export default function MerchantWithdrawScreen() {
           },
         },
       ]
+    );
+  }
+
+  if (!booted && !wallet?.pixKey) {
+    return (
+      <MobileShell style={styles.screen}>
+        <BackHeader title="Pedir saque" fallbackHref="/merchant/wallet" />
+        <View style={styles.boot}>
+          <ActivityIndicator color={theme.colors.primary} />
+          <Text style={styles.bootText}>Carregando chave Pix…</Text>
+        </View>
+      </MobileShell>
     );
   }
 
@@ -280,13 +368,14 @@ export default function MerchantWithdrawScreen() {
             value={amountStr}
             onChangeText={setAmountStr}
             keyboardType="decimal-pad"
-            placeholder="0,00"
+            placeholder="ex.: 50"
             placeholderTextColor={theme.colors.textMuted}
           />
           <TouchableOpacity onPress={fillAll} style={styles.allBtn}>
             <Text style={styles.allBtnText}>Tudo</Text>
           </TouchableOpacity>
         </View>
+        <Text style={styles.amountHint}>Pode digitar só o inteiro: 1 = R$ 1,00 · 500 = R$ 500,00</Text>
 
         <TouchableOpacity
           style={[
@@ -306,6 +395,8 @@ export default function MerchantWithdrawScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: theme.colors.background },
+  boot: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10 },
+  bootText: { color: theme.colors.textMuted, fontSize: theme.fontSize.sm },
   content: { padding: 16, gap: 12, paddingBottom: 40 },
   balCard: {
     backgroundColor: theme.colors.surface,
@@ -361,6 +452,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: theme.colors.text,
   },
+  amountHint: { color: theme.colors.textMuted, fontSize: 12, marginTop: -4 },
   allBtn: {
     paddingHorizontal: 10,
     paddingVertical: 6,

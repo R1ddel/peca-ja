@@ -17,24 +17,34 @@ import { useOrders } from '@/context/OrdersContext';
 import {
   isValidLatLng,
   resolveBusinessCoords,
+  resolveDeliveryCoords,
   type LatLng,
 } from '@/utils/orderGeo';
 import { useDeliveryTarget } from '@/hooks/useDeliveryTarget';
 import { deliveryTargetLabel } from '@/utils/deliveryTarget';
 import {
   buildDeliveryLeg,
+  driverRoutePhase,
   formatDistanceKm,
   haversineKm,
   resolveBestRouteLeg,
-  routeKey,
+  smoothRouteForDisplay,
+  splitRouteProgress,
   type RouteLeg,
 } from '@/utils/driverRoute';
+import { useOffRouteRecalc } from '@/hooks/useOffRouteRecalc';
+import {
+  alertDriverOffRoute,
+  alertDriverRouteRecalc,
+} from '@/services/rolePushAlerts';
 import {
   openGoogleNavigate,
   openGoogleToPlace,
   openWazeNavigate,
   openWazeToPlace,
 } from '@/utils/openMaps';
+import { ActivateGpsButton } from '@/components/ActivateGpsButton';
+import { requestLocationAccess } from '@/utils/requestLocationAccess';
 
 const ACCENT = '#7C3AED';
 const ARRIVE_M = 45;
@@ -76,8 +86,11 @@ export default function DriverNavScreen() {
   const [follow, setFollow] = useState(true);
   const [leg, setLeg] = useState<RouteLeg | null>(null);
   const [routing, setRouting] = useState(false);
+  const [routeVersion, setRouteVersion] = useState(0);
   const [gpsReady, setGpsReady] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
+  const [gpsBusy, setGpsBusy] = useState(false);
+  const [gpsAttempt, setGpsAttempt] = useState(0);
   const [opening, setOpening] = useState<'waze' | 'google' | null>(null);
 
   followRef.current = follow;
@@ -85,21 +98,32 @@ export default function DriverNavScreen() {
 
   const shop = useMemo(() => (order ? shopOf(order) : null), [order]);
   const customerTarget = useDeliveryTarget(order ?? null);
-  const customer = customerTarget.point;
+  // Nunca deixa a nav quebrar se o GPS/pin do cliente atrasar — cai no endereço.
+  const customer = useMemo(() => {
+    if (customerTarget.point && isValidLatLng(customerTarget.point.latitude, customerTarget.point.longitude)) {
+      return customerTarget.point;
+    }
+    if (!order) return null;
+    return resolveDeliveryCoords(order.address || order.city || order.id);
+  }, [customerTarget.point, order]);
 
-  const phase: 'to_shop' | 'to_customer' = order?.pickupVerifiedAt
-    ? 'to_customer'
-    : order?.status === 'saiu_entrega'
-      ? 'to_customer'
-      : 'to_shop';
+  const phase = order ? driverRoutePhase(order) : 'to_shop';
 
-  const destination = phase === 'to_shop' ? shop : customer;
+  // Fase loja só exige shop; fase cliente exige customer (com fallback acima).
+  const destination =
+    phase === 'done' ? null : phase === 'to_shop' ? shop : customer;
   const destTitle =
-    phase === 'to_shop' ? order?.businessName ?? 'Loja' : 'Cliente';
+    phase === 'to_shop'
+      ? order?.businessName ?? 'Loja'
+      : phase === 'to_customer'
+        ? 'Cliente'
+        : 'Entrega concluída';
   const destSubtitle =
     phase === 'to_shop'
       ? 'Retirada do pedido'
-      : order?.address ?? 'Endereço de entrega';
+      : phase === 'to_customer'
+        ? order?.address ?? 'Endereço de entrega'
+        : 'Código do cliente confirmado';
 
   const remainingKm = useMemo(() => {
     if (!driverPos || !destination) return leg?.distanceKm ?? 0;
@@ -129,26 +153,24 @@ export default function DriverNavScreen() {
 
       void (async () => {
         try {
-          const { status } = await Location.requestForegroundPermissionsAsync();
+          const access = await requestLocationAccess();
           if (cancelled) return;
-          if (status !== 'granted') {
-            setGpsError('Ative a localização para navegar.');
+          if (!access.ok || !access.coords) {
+            setGpsError(access.message || 'Ative a localização para navegar.');
             setGpsReady(true);
             return;
           }
 
           await Location.enableNetworkProviderAsync().catch(() => {});
 
-          const current = await Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.BestForNavigation,
-          });
-          if (cancelled) return;
           const pos = {
-            latitude: current.coords.latitude,
-            longitude: current.coords.longitude,
+            latitude: access.coords.latitude,
+            longitude: access.coords.longitude,
           };
-          const hdg = current.coords.heading ?? 0;
+          const hdg =
+            typeof access.coords.heading === 'number' ? access.coords.heading : 0;
           const safeHdg = hdg >= 0 ? hdg : 0;
+          setGpsError(null);
           setDriverPos(pos);
           setHeading(safeHdg);
           headingRef.current = safeHdg;
@@ -189,11 +211,22 @@ export default function DriverNavScreen() {
         cancelled = true;
         sub?.remove();
       };
-    }, [animateFollow])
+    }, [animateFollow, gpsAttempt])
   );
 
+  const bumpRoute = useCallback(() => setRouteVersion((v) => v + 1), []);
+  const hasGpsAnchor = !!driverPos;
+
   useEffect(() => {
-    if (!destination) return;
+    setLeg(null);
+  }, [phase, order?.id]);
+
+  useEffect(() => {
+    if (phase === 'done' || !destination) {
+      setLeg(null);
+      setRouting(false);
+      return;
+    }
     const from = driverPos ?? shop;
     if (!from) return;
 
@@ -213,13 +246,56 @@ export default function DriverNavScreen() {
       cancelled = true;
       clearTimeout(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     order?.id,
     phase,
     destination?.latitude,
     destination?.longitude,
-    driverPos ? routeKey(driverPos, destination!) : 'no-gps',
+    hasGpsAnchor,
+    routeVersion,
   ]);
+
+  useOffRouteRecalc({
+    enabled:
+      phase !== 'done' &&
+      !!driverPos &&
+      !!destination &&
+      !!leg &&
+      leg.coordinates.length >= 2,
+    driverPos,
+    routeCoords: leg?.coordinates ?? [],
+    onRecalc: bumpRoute,
+    onOffRoute: () => {
+      if (!order?.id) return;
+      void alertDriverOffRoute({ orderId: order.id });
+    },
+    onRecalcStart: () => {
+      if (!order?.id) return;
+      void alertDriverRouteRecalc({ orderId: order.id });
+    },
+  });
+
+  const routeOrigin = driverPos ?? shop;
+  const fullRoute = useMemo(() => {
+    if (phase === 'done' || !destination || !routeOrigin) return [];
+    if (leg?.coordinates && leg.coordinates.length >= 2) {
+      return smoothRouteForDisplay(leg.coordinates, 64);
+    }
+    return smoothRouteForDisplay(
+      buildDeliveryLeg(routeOrigin, destination, 'Rota').coordinates,
+      64
+    );
+  }, [leg, phase, destination, routeOrigin]);
+  const { past: routePast, remaining: routeCoords } = useMemo(
+    () => splitRouteProgress(fullRoute, driverPos),
+    [fullRoute, driverPos]
+  );
+  const displayLeg =
+    destination && routeOrigin
+      ? leg ?? buildDeliveryLeg(routeOrigin, destination, 'Rota')
+      : null;
+  const customerPin = customer ?? destination ?? shop;
 
   function recenter() {
     setFollow(true);
@@ -254,20 +330,54 @@ export default function DriverNavScreen() {
     }
   }
 
-  if (!order || !shop || !customer || !destination) {
+  if (!order || !shop) {
     return (
       <View style={[styles.root, { paddingTop: insets.top }]}>
         <TouchableOpacity style={styles.backFab} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={22} color="#fff" />
         </TouchableOpacity>
         <View style={styles.center}>
-          <Text style={styles.missing}>Pedido não encontrado.</Text>
+          <Text style={styles.missing}>
+            {!order ? 'Pedido não encontrado.' : 'Aguardando ponto da rota…'}
+          </Text>
         </View>
       </View>
     );
   }
 
-  const displayLeg = leg ?? buildDeliveryLeg(driverPos ?? shop, destination, 'Rota');
+  if (phase === 'done' || !destination) {
+    return (
+      <View style={[styles.root, { paddingTop: insets.top }]}>
+        <TouchableOpacity
+          style={styles.backFab}
+          onPress={() => router.replace('/driver' as any)}
+        >
+          <Ionicons name="arrow-back" size={22} color="#fff" />
+        </TouchableOpacity>
+        <View style={styles.center}>
+          <Ionicons name="checkmark-circle" size={56} color="#34D399" />
+          <Text style={[styles.missing, { color: '#fff', fontWeight: '800', fontSize: 18 }]}>
+            Entrega concluída
+          </Text>
+          <Text style={[styles.missing, { marginTop: 8 }]}>
+            Código do cliente confirmado. A rota encerrou.
+          </Text>
+          <TouchableOpacity
+            style={{
+              marginTop: 20,
+              backgroundColor: ACCENT,
+              borderRadius: 12,
+              paddingVertical: 12,
+              paddingHorizontal: 20,
+            }}
+            onPress={() => router.replace('/driver' as any)}
+          >
+            <Text style={{ color: '#fff', fontWeight: '800' }}>Voltar ao painel</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View style={styles.root}>
@@ -292,37 +402,57 @@ export default function DriverNavScreen() {
         pitchEnabled
         onPanDrag={() => setFollow(false)}
       >
-        <Polyline
-          coordinates={displayLeg.coordinates}
-          strokeColor="#33B5E5"
-          strokeWidth={6}
-          lineCap="round"
-          lineJoin="round"
-        />
+        {routePast.length > 1 ? (
+          <Polyline
+            coordinates={routePast}
+            strokeColor="#9CA3AF"
+            strokeWidth={5}
+            lineCap="round"
+            lineJoin="round"
+          />
+        ) : null}
+        {routeCoords.length > 1 ? (
+          <>
+            <Polyline
+              coordinates={routeCoords}
+              strokeColor="#FFFFFF"
+              strokeWidth={11}
+              lineCap="round"
+              lineJoin="round"
+            />
+            <Polyline
+              coordinates={routeCoords}
+              strokeColor="#2563EB"
+              strokeWidth={6}
+              lineCap="round"
+              lineJoin="round"
+            />
+          </>
+        ) : null}
         <Marker
           coordinate={shop}
           title={order.businessName}
           description="Retirada"
           pinColor="#F59E0B"
         />
-        <Marker
-          coordinate={customer}
-          title="Pedido"
-          description={
-            customerTarget.source
-              ? deliveryTargetLabel(customerTarget.source)
-              : order.address
-          }
-          pinColor="#10B981"
-        />
-        {destination ? (
+        {customerPin ? (
           <Marker
-            coordinate={destination}
-            title={destTitle}
-            description="Chegue aqui"
-            pinColor="#EF4444"
+            coordinate={customerPin}
+            title="Pedido"
+            description={
+              customerTarget.source
+                ? deliveryTargetLabel(customerTarget.source)
+                : order.address
+            }
+            pinColor="#10B981"
           />
         ) : null}
+        <Marker
+          coordinate={destination}
+          title={destTitle}
+          description="Chegue aqui"
+          pinColor="#EF4444"
+        />
       </MapView>
 
       <View style={[styles.topBar, { paddingTop: insets.top + 8 }]}>
@@ -340,8 +470,8 @@ export default function DriverNavScreen() {
             <Text style={styles.topMeta}>Calculando melhor rota…</Text>
           ) : (
             <Text style={styles.topMeta}>
-              {formatDistanceKm(remainingKm)} · ~{displayLeg.minutes} min
-              {displayLeg.source === 'osrm' ? ' · melhor caminho' : ''}
+              {formatDistanceKm(remainingKm)} · ~{displayLeg?.minutes ?? '—'} min
+              {displayLeg?.source === 'osrm' ? ' · melhor caminho' : ''}
             </Text>
           )}
         </View>
@@ -358,7 +488,31 @@ export default function DriverNavScreen() {
 
       <View style={[styles.bottom, { paddingBottom: Math.max(insets.bottom, 14) }]}>
         {gpsError ? (
-          <Text style={styles.warn}>{gpsError}</Text>
+          <View style={{ gap: 6, marginBottom: 8 }}>
+            <Text style={styles.warn}>{gpsError}</Text>
+            <ActivateGpsButton
+              busy={gpsBusy}
+              message="A navegação retoma sozinha depois de liberar o GPS."
+              onActivate={async () => {
+                setGpsBusy(true);
+                try {
+                  const access = await requestLocationAccess();
+                  if (access.ok && access.coords) {
+                    setGpsError(null);
+                    setDriverPos({
+                      latitude: access.coords.latitude,
+                      longitude: access.coords.longitude,
+                    });
+                    setGpsAttempt((n) => n + 1);
+                  } else {
+                    setGpsError(access.message);
+                  }
+                } finally {
+                  setGpsBusy(false);
+                }
+              }}
+            />
+          </View>
         ) : !gpsReady ? (
           <View style={styles.rowCenter}>
             <ActivityIndicator color="#33B5E5" />

@@ -13,7 +13,7 @@ import {
   dummyPasswordCheck,
   newNumericCode,
 } from '@/services/platformCrypto';
-import { sendPasswordResetEmail } from '@/services/resetMail';
+import { sendPartnerWelcomeEmail, sendPasswordResetEmail } from '@/services/resetMail';
 import {
   mutatePlatformState,
   loadPlatformState,
@@ -46,6 +46,7 @@ import { dualWriteShopSafe } from '@/services/relCatalogStore';
 import { dualWriteOrderSafe, dualWriteOrdersSafe } from '@/services/relOrdersStore';
 import { dualWriteLedgerSafe } from '@/services/relLedgerStore';
 import { dualWriteTicketSafe } from '@/services/relHqStore';
+import { assertOrderPaidOnMercadoPago } from '@/services/mpOrderPaymentGate';
 
 function publicUser(u: PlatformUser): AuthPublicUser {
   const { passwordHash: _h, passwordSalt: _s, ...rest } = u;
@@ -516,6 +517,14 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     if (!order?.id) {
       return { ok: false, code: 'VALIDATION', message: 'Pedido inválido.' };
     }
+    const existingForGate = state0.orders.find((o) => o.id === order.id);
+    const paidGate = await assertOrderPaidOnMercadoPago(order, {
+      existing: existingForGate,
+      knownOrders: state0.orders,
+    });
+    if (!paidGate.ok) {
+      return { ok: false, code: paidGate.code, message: paidGate.message };
+    }
     let mirrored: Order | null = null;
     const out = await mutatePlatformState((state) => {
       const existing = state.orders.find((o) => o.id === order.id);
@@ -578,15 +587,30 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     const user = requireUser(state0, action.token);
     if (!user) return { ok: false, code: 'AUTH', message: 'Sessão inválida ou expirada.' };
     const incoming = Array.isArray(action.orders) ? action.orders : [];
+    for (const inc of incoming as Order[]) {
+      if (!inc?.id) continue;
+      const existingForGate = state0.orders.find((o) => o.id === inc.id);
+      const paidGate = await assertOrderPaidOnMercadoPago(inc, {
+        existing: existingForGate,
+        knownOrders: state0.orders,
+      });
+      if (!paidGate.ok) {
+        return { ok: false, code: paidGate.code, message: paidGate.message };
+      }
+    }
     let mirroredOrders: Order[] = [];
     const out = await mutatePlatformState((state) => {
       // Local-first: merge com proteção — não deixa zerar total financeiro de pedido alheio
+      const owned = ownedBusinessIds(state, user);
+      const staff = isStaffRole(applyCeoBootstrap(user).platformRole);
       const safeIncoming = (incoming as Order[]).map((inc) => {
         const prev = state.orders.find((o) => o.id === inc.id);
         if (!prev) return inc;
         if (prev.userId && prev.userId !== user.id && inc.userId !== user.id) {
           return {
             ...inc,
+            // Nunca deixa loja/entregador sobrescrever o dono do pedido.
+            userId: prev.userId,
             total: prev.total,
             establishmentAmount: prev.establishmentAmount,
             driverAmount: prev.driverAmount,
@@ -599,11 +623,14 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
       });
       const orders = mergeOrdersPreferNewer(state.orders, safeIncoming);
       mirroredOrders = safeIncoming;
+      const visible = orders.filter(
+        (o) => orderVisibleToUser(o, user) || owned.has(o.businessId) || staff
+      );
       return {
         state: { ...state, orders },
         result: {
           ok: true as const,
-          orders: orders.map((o) => sanitizeOrderForUser(o, user, ownedBusinessIds(state, user))),
+          orders: visible.map((o) => sanitizeOrderForUser(o, user, owned)),
           revision: state.revision + 1,
         },
       };
@@ -702,6 +729,32 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
       0
     );
     return { ok: true, entries, balance };
+  }
+
+  if (action.action === 'my_withdrawals') {
+    const state = await loadPlatformState();
+    const user = requireUser(state, action.token);
+    if (!user) return { ok: false, code: 'AUTH', message: 'Sessão inválida ou expirada.' };
+    const want = action.ownerType || 'driver';
+    const list = (state.manualWithdrawals || []).filter((r) => {
+      if (want === 'driver') {
+        return r.ownerType === 'driver' && r.ownerId === user.id;
+      }
+      const businessId = String(action.businessId || '').trim();
+      if (!businessId || !userOwnsBusiness(state, user, businessId)) return false;
+      return r.ownerType === 'merchant' && r.ownerId === businessId;
+    });
+    return {
+      ok: true,
+      withdrawals: list.map((r) => ({
+        id: r.id,
+        ownerType: r.ownerType,
+        amount: r.amount,
+        status: r.status,
+        createdAt: r.createdAt,
+        paidAt: r.paidAt || null,
+      })),
+    };
   }
 
   if (action.action === 'ledger_post') {
@@ -987,7 +1040,7 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
     if (input.email.trim().toLowerCase() !== emailKey) {
       return { ok: false, code: 'AUTH', message: 'Só dá para enviar o próprio cadastro.' };
     }
-    return mutatePlatformState((state) => {
+    const out = await mutatePlatformState((state) => {
       const now = new Date().toISOString();
       const apps = state.applications || [];
       // 1) id local  2) mesmo e-mail (prioriza aprovado — HQ pode ter aprovado outro id)
@@ -1044,15 +1097,30 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
           localApplicationId: input.id,
         },
       };
+      const isNew = idx < 0;
       const applications =
         idx >= 0
           ? apps.map((a, i) => (i === idx ? next : a))
           : [next, ...apps];
       return {
         state: { ...state, applications },
-        result: { ok: true as const, application: next },
+        result: { ok: true as const, application: next, isNew },
       };
     });
+    if (
+      out &&
+      typeof out === 'object' &&
+      (out as { ok?: boolean }).ok &&
+      (out as { isNew?: boolean }).isNew
+    ) {
+      void sendPartnerWelcomeEmail({
+        email: emailKey,
+        name: input.name,
+        role: 'driver',
+        kind: 'received',
+      });
+    }
+    return out;
   }
 
   if (action.action === 'support_order_ready') {
@@ -1085,6 +1153,7 @@ export async function handlePlatformAction(action: PlatformAction): Promise<any>
           : current.preparedLineIds,
         offeredToDriverId: offerToFleetId || current.offeredToDriverId || null,
         offerExpiresAt: offerToFleetId ? expires.toISOString() : current.offerExpiresAt || null,
+        offerOpenAt: offerToFleetId ? null : current.offerOpenAt || null,
         offerDeclinedBy: [],
         updatedAt: now.toISOString(),
       };

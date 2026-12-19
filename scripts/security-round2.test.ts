@@ -29,6 +29,11 @@ import {
 } from '../server/security';
 import { handlePlatformAction } from '../services/platformEngine';
 import { fleetHeartbeat, verifyDriverToken } from '../services/fleetEngine';
+import {
+  setMpPaidLookupForTests,
+  setMpPaidSearchForTests,
+} from '../services/mpOrderPaymentGate';
+import type { Order } from '../types';
 
 let failed = 0;
 let passed = 0;
@@ -279,6 +284,105 @@ await test('P3 list_shops filtra Recheck/teste', async () => {
   assert.equal(listed.ok, true);
   const names = (listed.shops || []).map((s: { name?: string }) => String(s.name || ''));
   assert.equal(names.some((n: string) => /recheck|\bteste\b/i.test(n)), false);
+});
+
+function paidOrderFixture(userId: string, patch?: Partial<Order>): Order {
+  const now = new Date().toISOString();
+  return {
+    id: `PJSEC${Date.now().toString().slice(-8)}`,
+    userId,
+    businessId: 'biz_sec_gate',
+    businessName: 'Loja Gate',
+    businessImage: '',
+    items: [],
+    subtotal: 30,
+    deliveryFee: 5,
+    total: 37,
+    status: 'confirmado',
+    paymentConfirmed: true,
+    paymentMethod: 'Pix',
+    paymentProvider: 'mercadopago',
+    paymentId: 'ORDTESTPAID1',
+    address: 'Rua Teste, 1',
+    createdAt: now,
+    updatedAt: now,
+    estimatedDelivery: '30-45 min',
+    ...patch,
+  };
+}
+
+await test('P0-5 pedido pago sem confirmação MP não grava', async () => {
+  setMpPaidLookupForTests(async () => ({
+    id: 'ORDTESTPAID1',
+    status: 'awaiting_payment',
+    amount: 37,
+    externalReference: 'draft_sec',
+    rawStatus: 'pending',
+  }));
+  setMpPaidSearchForTests(async () => null);
+  try {
+    const stamp = Date.now();
+    const reg = await handlePlatformAction({
+      action: 'register',
+      name: 'QA Gate',
+      email: `sec_gate_${stamp}@pecaja.local`,
+      phone: '11999999999',
+      password: 'senha123',
+      address: 'Mucugê',
+    });
+    assert.equal(reg.ok, true);
+    const token = reg.token as string;
+    const userId = (reg.user?.id || reg.userId) as string;
+    const order = paidOrderFixture(userId);
+    const up = await handlePlatformAction({
+      action: 'upsert_order',
+      token,
+      order,
+    });
+    assert.equal(up.ok, false);
+    assert.equal(up.code, 'NOT_PAID');
+    const listed = await handlePlatformAction({ action: 'list_orders', token });
+    const found = (listed.orders || []).find((o: Order) => o.id === order.id);
+    assert.equal(found, undefined);
+  } finally {
+    setMpPaidLookupForTests(null);
+    setMpPaidSearchForTests(null);
+  }
+});
+
+await test('P0-5 pedido pago só grava depois do MP confirmar', async () => {
+  setMpPaidLookupForTests(async (id) => ({
+    id,
+    status: 'paid',
+    amount: 37,
+    externalReference: 'draft_sec',
+    rawStatus: 'processed',
+  }));
+  try {
+    const stamp = Date.now();
+    const reg = await handlePlatformAction({
+      action: 'register',
+      name: 'QA Gate Ok',
+      email: `sec_gate_ok_${stamp}@pecaja.local`,
+      phone: '11999999999',
+      password: 'senha123',
+      address: 'Mucugê',
+    });
+    assert.equal(reg.ok, true);
+    const token = reg.token as string;
+    const userId = (reg.user?.id || reg.userId) as string;
+    const order = paidOrderFixture(userId, { paymentId: `ORDTESTOK${stamp}` });
+    const up = await handlePlatformAction({
+      action: 'upsert_order',
+      token,
+      order,
+    });
+    assert.equal(up.ok, true);
+    assert.equal(up.order?.paymentConfirmed, true);
+  } finally {
+    setMpPaidLookupForTests(null);
+    setMpPaidSearchForTests(null);
+  }
 });
 
 console.log(`\n${passed} passou, ${failed} falhou`);

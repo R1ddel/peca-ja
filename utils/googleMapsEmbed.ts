@@ -55,7 +55,18 @@ export function googleMapsEmbedDirectionsUrl(
 
   const destLabel = encodeURIComponent(opts?.label || 'Destino');
   const center = mid(from, to);
-  const zoom = opts?.zoom ?? 14;
+  // Zoom dinâmico: rotas longas (GPS longe) precisam de zoom baixo, senão só aparece um pontinho.
+  const span = Math.max(
+    Math.abs(from.latitude - to.latitude),
+    Math.abs(from.longitude - to.longitude)
+  );
+  let autoZoom = 14;
+  if (span > 8) autoZoom = 5;
+  else if (span > 3) autoZoom = 7;
+  else if (span > 1) autoZoom = 9;
+  else if (span > 0.35) autoZoom = 11;
+  else if (span > 0.12) autoZoom = 13;
+  const zoom = opts?.zoom ?? autoZoom;
 
   return (
     `https://maps.google.com/maps` +

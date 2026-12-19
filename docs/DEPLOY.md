@@ -40,8 +40,11 @@ npm run db:init
 | `MP_PAYOUT_MODE` | `live` (nunca `simulate` em prod) |
 
 3. **Generate Domain**
-4. Health: `https://SEU-DOMINIO.up.railway.app/health`  
-   Deve retornar `"fleet":"postgres"`, `"platform":"postgres"`, `"payments":true`.
+4. Health:
+   - `GET /live` — processo vivo (sempre 200 se o container está no ar)
+   - `GET /ready` — Postgres ok (Railway healthcheck)
+   - `GET /health` — compatível; em prod retorna `{"ok":true}`  
+   Detalhes e SLA: [UPTIME_SLA.md](./UPTIME_SLA.md). Watchdog: `npm run uptime:watch`.
 5. Privacidade (Play Store): `https://SEU-DOMINIO.up.railway.app/privacy`
 6. Rotas: `/api/fleet`, `/api/platform`, `/api/payments/pix`, `/api/payments/refund`, `/api/payments/withdraw`, …
 7. Depois do domínio: `npm run api:url -- https://SEU-DOMINIO.up.railway.app`

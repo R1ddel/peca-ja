@@ -13,12 +13,16 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as ImagePicker from 'expo-image-picker';
-import * as Location from 'expo-location';
 import { useFocusEffect, router } from 'expo-router';
 import { BackHeader } from '@/components/BackHeader';
 import { Button } from '@/components/Button';
 import { KeyboardScreen } from '@/components/KeyboardScreen';
 import { MobileShell } from '@/components/MobileShell';
+import { ActivateGpsButton } from '@/components/ActivateGpsButton';
+import { ShopPhotoCropModal, type ShopPhotoKind } from '@/components/ShopPhotoCropModal';
+import { requestLocationAccess } from '@/utils/requestLocationAccess';
+import { getApiBaseUrl } from '@/services/apiBase';
+import { uploadShopImage } from '@/services/mediaUpload';
 import { useAuth } from '@/context/AuthContext';
 import { resolveOperatorMerchantContext } from '@/utils/merchantStores';
 import {
@@ -62,6 +66,9 @@ export default function MerchantSettingsScreen() {
   const [newPaymentName, setNewPaymentName] = useState('');
   const [saving, setSaving] = useState(false);
   const [pinBusy, setPinBusy] = useState(false);
+  const [gpsDeniedMsg, setGpsDeniedMsg] = useState<string | null>(null);
+  const [crop, setCrop] = useState<{ kind: ShopPhotoKind; uri: string } | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
 
   const refresh = useCallback(async () => {
     const { app, shop: foundShop } = await resolveOperatorMerchantContext(user?.email);
@@ -92,7 +99,26 @@ export default function MerchantSettingsScreen() {
     }));
   }
 
-  async function pick(kind: 'image' | 'coverImage') {
+  function savedPhotoUri(kind: ShopPhotoKind): string | null {
+    if (!shop) return null;
+    const raw = kind === 'coverImage' ? shop.coverImage || shop.image : shop.image;
+    const uri = (raw || '').trim();
+    if (!uri) return null;
+    if (/^(https?:|data:|blob:|file:|content:|ph:|assets-library:)/i.test(uri)) return uri;
+    if (uri.startsWith('/')) return `${getApiBaseUrl().replace(/\/$/, '')}${uri}`;
+    return null;
+  }
+
+  function openPhoto(kind: ShopPhotoKind) {
+    const saved = savedPhotoUri(kind);
+    if (saved) {
+      setCrop({ kind, uri: saved });
+      return;
+    }
+    void pick(kind);
+  }
+
+  async function pick(kind: ShopPhotoKind) {
     const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!perm.granted) {
       Alert.alert('Fotos', 'Permita o acesso à galeria.');
@@ -100,13 +126,38 @@ export default function MerchantSettingsScreen() {
     }
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
-      quality: 0.85,
-      // allowsEditing trava o retorno em vários Android/Expo Go
+      quality: 1,
+      base64: false,
+      // allowsEditing trava o retorno em vários Android/Expo Go.
+      // O enquadramento acontece na tela própria, depois da escolha.
       allowsEditing: false,
     });
-    if (result.canceled || !result.assets[0]?.uri || !appId) return;
-    const updated = await patchShop(appId, { [kind]: result.assets[0].uri });
-    if (updated) setShop(updated);
+    if (result.canceled || !result.assets[0]?.uri) return;
+    setCrop({ kind, uri: result.assets[0].uri });
+  }
+
+  async function saveCroppedPhoto(result: { uri: string; base64: string; mimeType: string }) {
+    if (!crop || !appId) return;
+    setPhotoBusy(true);
+    try {
+      const uploaded = await uploadShopImage(result.uri, {
+        kind: crop.kind === 'coverImage' ? 'cover' : 'logo',
+        shopId: appId,
+        base64: result.base64,
+        mimeType: result.mimeType,
+      });
+      if (!uploaded.ok) {
+        Alert.alert('Foto', uploaded.error);
+        return;
+      }
+      const updated = await patchShop(appId, { [crop.kind]: uploaded.url });
+      if (updated) setShop(updated);
+      setCrop(null);
+    } catch (e: any) {
+      Alert.alert('Foto', e?.message || 'Não foi possível enviar a imagem.');
+    } finally {
+      setPhotoBusy(false);
+    }
   }
 
   async function save() {
@@ -187,37 +238,37 @@ export default function MerchantSettingsScreen() {
   async function setPinFromGps() {
     if (!appId) return;
     setPinBusy(true);
+    setGpsDeniedMsg(null);
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
+      const access = await requestLocationAccess();
+      if (!access.ok || !access.coords) {
+        setGpsDeniedMsg(access.message);
         Alert.alert(
           'GPS',
-          'Permita a localização neste celular (deve estar na loja) para gravar o pin do frete.'
+          access.message ||
+            'Permita a localização neste celular (deve estar na loja) para gravar o pin do frete.'
         );
         return;
       }
-      const pos = await Promise.race([
-        Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('gps-timeout')), 12000)
-        ),
-      ]);
-      const { latitude, longitude } = pos.coords;
+      const { latitude, longitude } = access.coords;
       if (!isValidLatLng(latitude, longitude)) {
+        setGpsDeniedMsg('Não foi possível ler a posição.');
         Alert.alert('GPS', 'Não foi possível ler a posição.');
         return;
       }
       const updated = await patchShop(appId, { latitude, longitude });
       if (updated) {
         setShop(updated);
+        setGpsDeniedMsg(null);
         Alert.alert(
           'Pin salvo',
           'O frete do cliente agora usa este ponto até a porta dele. Atualize se mudar de endereço.'
         );
       }
     } catch {
+      setGpsDeniedMsg(
+        'Falha ao ler a localização (demorou ou sem sinal). Fique na loja e toque em Ativar GPS.'
+      );
       Alert.alert(
         'GPS',
         'Falha ao ler a localização (demorou ou sem sinal). Fique na loja e tente de novo.'
@@ -266,7 +317,12 @@ export default function MerchantSettingsScreen() {
     <MobileShell style={styles.screen}>
       <BackHeader title="Loja e horários" fallbackHref="/merchant" />
       <KeyboardScreen contentContainerStyle={styles.content}>
-        <TouchableOpacity onPress={() => void pick('coverImage')} activeOpacity={0.9}>
+        <TouchableOpacity
+          onPress={() => openPhoto('coverImage')}
+          activeOpacity={0.9}
+          accessibilityRole="button"
+          accessibilityLabel="Editar foto de fundo"
+        >
           <Image
             source={getBusinessCoverSource({
               name: shop.name,
@@ -288,8 +344,10 @@ export default function MerchantSettingsScreen() {
 
         <TouchableOpacity
           style={styles.logoWrap}
-          onPress={() => void pick('image')}
+          onPress={() => openPhoto('image')}
           activeOpacity={0.9}
+          accessibilityRole="button"
+          accessibilityLabel="Editar foto de perfil"
         >
           <Image
             source={getBusinessLogoSource({
@@ -468,6 +526,18 @@ export default function MerchantSettingsScreen() {
             </>
           )}
         </TouchableOpacity>
+        {gpsDeniedMsg || !isValidLatLng(shop.latitude, shop.longitude) ? (
+          <ActivateGpsButton
+            title="Ativar GPS"
+            busy={pinBusy}
+            message={
+              gpsDeniedMsg ||
+              'Ative o GPS estando na loja para gravar o pin do frete.'
+            }
+            onActivate={() => void setPinFromGps()}
+            compact
+          />
+        ) : null}
         {isValidLatLng(shop.latitude, shop.longitude) ? (
           <TouchableOpacity onPress={() => void clearPin()} style={styles.pinClear}>
             <Text style={styles.pinClearText}>Remover pin</Text>
@@ -561,6 +631,20 @@ export default function MerchantSettingsScreen() {
           <Ionicons name="chevron-forward" size={18} color={theme.colors.textMuted} />
         </TouchableOpacity>
       </KeyboardScreen>
+      <ShopPhotoCropModal
+        visible={!!crop}
+        kind={crop?.kind ?? 'image'}
+        uri={crop?.uri ?? null}
+        busy={photoBusy}
+        onCancel={() => {
+          if (!photoBusy) setCrop(null);
+        }}
+        onPickAnother={() => {
+          if (!crop || photoBusy) return;
+          void pick(crop.kind);
+        }}
+        onConfirm={(result) => void saveCroppedPhoto(result)}
+      />
     </MobileShell>
   );
 }

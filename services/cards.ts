@@ -328,6 +328,8 @@ export type ChargeSavedCardInput = {
   businessDeliveryFee?: number | null;
   deliveryFeeOverride?: number;
   discount?: number;
+  merchantDiscount?: number;
+  platformDiscount?: number;
   merchantAbsorbsDelivery?: number;
   itemUnits?: number;
   applicationId?: string;
@@ -370,6 +372,8 @@ export async function chargeSavedCard(
         businessDeliveryFee: opts.businessDeliveryFee,
         deliveryFeeOverride: opts.deliveryFeeOverride,
         discount: opts.discount,
+        merchantDiscount: opts.merchantDiscount,
+        platformDiscount: opts.platformDiscount,
         merchantAbsorbsDelivery: opts.merchantAbsorbsDelivery,
         itemUnits: opts.itemUnits,
         kind: opts.card.kind,

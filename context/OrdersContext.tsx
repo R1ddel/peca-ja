@@ -47,8 +47,10 @@ import { makeLineId, normalizeCartItem } from '@/utils/cartLine';
 import { isMockFleetDriverId } from '@/utils/driverOps';
 import {
   applyDispatchPatches,
+  canDriverClaimRide,
   computeFairDispatchPatches,
   driverHasActiveJob,
+  isBroadcastOffer,
   isOfferActive,
   listDispatchQueue,
 } from '@/utils/driverDispatch';
@@ -83,8 +85,16 @@ import {
 } from '@/services/orderLedgerClient';
 import { getPlatformToken } from '@/services/platformSession';
 import { CustomerChatWatcher } from '@/components/CustomerChatWatcher';
+import { CustomerOrderPushWatcher } from '@/components/CustomerOrderPushWatcher';
+import { CustomerPromoWatcher } from '@/components/CustomerPromoWatcher';
+import { registerExpoPushToken } from '@/services/expoPushToken';
 import { clearedDriverAssignment, mergeOrderFields } from '@/utils/orderMerge';
 import { orderCancelBlockReason } from '@/utils/orderCancelWindow';
+import {
+  claimOrdersForUser,
+  knownUserIdsStorageKey,
+  orderBelongsToUser,
+} from '@/utils/orderOwnership';
 
 async function withPlatformToken<T>(
   fn: (token: string) => Promise<T | null>
@@ -115,6 +125,10 @@ interface OrdersContextType {
     paymentConfirmed?: boolean;
     deliveryFee?: number;
     discount?: number;
+    merchantDiscount?: number;
+    couponCode?: string;
+    merchantPromoId?: string;
+    couponMaxPerCustomer?: number;
     platformFee?: number;
     establishmentAmount?: number;
     driverAmount?: number;
@@ -172,7 +186,7 @@ interface OrdersContextType {
   driverLocations: Record<string, DriverLiveFix>;
   /** Roda a fila justa (expira ofertas e oferece novas). */
   runFairDispatch: () => Promise<void>;
-  /** Motoboy recusa a oferta exclusiva (e reabre a fila). */
+  /** Motoboy recusa a oferta exclusiva e a corrida abre para a cidade. */
   declineDriverOffer: (
     orderId: string,
     driverId: string
@@ -183,6 +197,10 @@ interface OrdersContextType {
   seedDriverLeagueDemo: () => Promise<{ drivers: number; orders: number }>;
   markOrderPreparing: (orderId: string) => VerifyResult;
   markOrderKitchenReady: (orderId: string) => VerifyResult;
+  /** Entregador chegou na loja (histórico + sync). */
+  markDriverArrivedAtShop: (orderId: string, driverId: string) => VerifyResult;
+  /** Entregador chegou no cliente (histórico + sync). */
+  markDriverArrivedAtCustomer: (orderId: string, driverId: string) => VerifyResult;
   togglePreparedLine: (orderId: string, lineId: string) => VerifyResult;
   flagOrderLineUnavailable: (
     orderId: string,
@@ -326,10 +344,51 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (!user?.id) return;
+    void registerExpoPushToken();
+  }, [user?.id]);
+
+  useEffect(() => {
     if (!isLoading) {
       AsyncStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
     }
   }, [orders, isLoading]);
+
+  // Login local→nuvem (ou troca de id): reatacha pedidos órfãos ao user atual.
+  useEffect(() => {
+    if (isLoading || !user?.id) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const key = knownUserIdsStorageKey();
+        const raw = await AsyncStorage.getItem(key);
+        const parsed = raw ? JSON.parse(raw) : [];
+        const known: string[] = Array.isArray(parsed)
+          ? parsed.filter((id): id is string => typeof id === 'string' && !!id)
+          : [];
+        const previousIds = known.filter((id) => id !== user.id);
+        const snapshot = ordersRef.current;
+        const claimed = claimOrdersForUser(snapshot, user, previousIds);
+        if (cancelled) return;
+        if (claimed.changed) {
+          setOrders(claimed.orders);
+          for (const orderId of claimed.claimedIds) {
+            const order = claimed.orders.find((o) => o.id === orderId);
+            if (order) {
+              void withPlatformToken((token) => platformUpsertOrder(order, token));
+            }
+          }
+        }
+        const nextKnown = [...new Set([...known, user.id])].slice(-20);
+        await AsyncStorage.setItem(key, JSON.stringify(nextKnown));
+      } catch {
+        /* ignore */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, user?.phone, isLoading]);
 
   const applyRemoteOrders = useCallback((remote: Order[]) => {
     if (!remote.length) return;
@@ -347,6 +406,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
           a.driverId !== b.driverId ||
           a.offeredToDriverId !== b.offeredToDriverId ||
           a.offerExpiresAt !== b.offerExpiresAt ||
+          a.offerOpenAt !== b.offerOpenAt ||
           a.kitchenReadyAt !== b.kitchenReadyAt
         ) {
           return next;
@@ -462,6 +522,10 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       paymentConfirmed?: boolean;
       deliveryFee?: number;
       discount?: number;
+      merchantDiscount?: number;
+      couponCode?: string;
+      merchantPromoId?: string;
+      couponMaxPerCustomer?: number;
       platformFee?: number;
       establishmentAmount?: number;
       driverAmount?: number;
@@ -488,6 +552,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       const deliveryFee =
         typeof params.deliveryFee === 'number' ? params.deliveryFee : baseDeliveryFee;
       const discount = Math.max(0, params.discount ?? 0);
+      const merchantDiscount = Math.max(0, params.merchantDiscount ?? 0);
       const itemUnits = countOrderItemUnits(params.items);
       const platformFee = params.platformFee ?? resolvePlatformFee(itemUnits);
       const total = resolveCustomerTotal(params.subtotal, deliveryFee, discount, platformFee);
@@ -524,6 +589,14 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
           subtotal: params.subtotal,
           deliveryFee,
           discount: discount > 0 ? discount : undefined,
+          merchantDiscount: merchantDiscount > 0 ? merchantDiscount : undefined,
+          couponCode: params.couponCode?.trim() || undefined,
+          merchantPromoId: params.merchantPromoId?.trim() || undefined,
+          couponMaxPerCustomer:
+            typeof params.couponMaxPerCustomer === 'number' &&
+            params.couponMaxPerCustomer > 0
+              ? Math.floor(params.couponMaxPerCustomer)
+              : undefined,
           total,
           status: paid || cashOnDelivery ? 'confirmado' : 'pendente',
           deliveryBy: params.deliveryBy ?? business?.deliveryBy ?? 'app',
@@ -542,7 +615,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
           cashFeePixAmount: cashOnDelivery ? platformFee : undefined,
           establishmentAmount:
             params.establishmentAmount ??
-            resolveEstablishmentAmount(params.subtotal, discount),
+            resolveEstablishmentAmount(params.subtotal, merchantDiscount),
           driverAmount: params.driverAmount ?? deliveryFee,
           paymentId: params.paymentId,
           paymentProvider: params.paymentProvider,
@@ -570,6 +643,14 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
         };
         return [created, ...prev];
       });
+
+      // Abre o chat loja↔cliente no momento do pedido.
+      ensureWelcomeMessages({
+        orderId: created.id,
+        peer: 'merchant',
+        peerName: created.customerName || 'Cliente',
+        businessName: created.businessName,
+      }).catch(() => {});
 
       if (paid) {
         scheduleOrderStatusNotifications({
@@ -715,6 +796,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
         driverPhone: null,
         offeredToDriverId: null,
         offerExpiresAt: null,
+        offerOpenAt: null,
       };
       setOrders((prev) =>
         prev.map((order) => (order.id === orderId ? cancelled : order))
@@ -897,6 +979,97 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       return { ok: true, order: next };
     },
     [orders, syncFleet]
+  );
+
+  const markDriverArrivedAtShop = useCallback(
+    (orderId: string, driverId: string): VerifyResult => {
+      const current = ordersRef.current.find((o) => o.id === orderId);
+      if (!current) return { ok: false, error: 'Pedido não encontrado.' };
+      if (current.status === 'cancelado' || current.status === 'entregue') {
+        return { ok: false, error: 'Pedido já encerrado.' };
+      }
+      if (!driverId || current.driverId !== driverId) {
+        return { ok: false, error: 'Só o entregador da corrida pode marcar chegada.' };
+      }
+      if (current.pickupVerifiedAt || current.status === 'saiu_entrega') {
+        return { ok: false, error: 'Retirada já liberada — vá até o cliente.' };
+      }
+      if (current.driverArrivedShopAt) {
+        return { ok: true, order: current };
+      }
+      const next: Order = {
+        ...ensureCodes(current),
+        driverArrivedShopAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? next : o)));
+      notifyOrderStatusNow({
+        id: next.id,
+        businessName: next.businessName,
+        status: 'chegou_loja',
+      }).catch(() => {});
+      appendSystemMessage({
+        orderId,
+        peer: 'driver',
+        text: '📍 Entregador chegou na loja.',
+      }).catch(() => {});
+      appendSystemMessage({
+        orderId,
+        peer: 'merchant',
+        text: '📍 Entregador chegou na loja. Digite o código de retirada quando for liberar o pedido.',
+      }).catch(() => {});
+      void withPlatformToken((token) => platformUpsertOrder(next, token));
+      void syncFleet({ force: true, extraOrders: [next] });
+      return { ok: true, order: next };
+    },
+    [syncFleet]
+  );
+
+  const markDriverArrivedAtCustomer = useCallback(
+    (orderId: string, driverId: string): VerifyResult => {
+      const current = ordersRef.current.find((o) => o.id === orderId);
+      if (!current) return { ok: false, error: 'Pedido não encontrado.' };
+      if (current.status === 'cancelado' || current.status === 'entregue') {
+        return { ok: false, error: 'Pedido já encerrado.' };
+      }
+      if (!driverId || current.driverId !== driverId) {
+        return { ok: false, error: 'Só o entregador da corrida pode marcar chegada.' };
+      }
+      if (current.status !== 'saiu_entrega' && !current.pickupVerifiedAt) {
+        return { ok: false, error: 'Retire o pedido na loja antes de marcar chegada no cliente.' };
+      }
+      if (current.deliveryVerifiedAt) {
+        return { ok: false, error: 'Entrega já confirmada.' };
+      }
+      if (current.driverArrivedCustomerAt) {
+        return { ok: true, order: current };
+      }
+      const next: Order = {
+        ...ensureCodes(current),
+        driverArrivedCustomerAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? next : o)));
+      notifyOrderStatusNow({
+        id: next.id,
+        businessName: next.businessName,
+        status: 'chegou_cliente',
+      }).catch(() => {});
+      appendSystemMessage({
+        orderId,
+        peer: 'driver',
+        text: '📍 Entregador chegou no endereço do cliente. Peça o código de entrega.',
+      }).catch(() => {});
+      appendSystemMessage({
+        orderId,
+        peer: 'merchant',
+        text: '📍 Entregador chegou no cliente.',
+      }).catch(() => {});
+      void withPlatformToken((token) => platformUpsertOrder(next, token));
+      void syncFleet({ force: true, extraOrders: [next] });
+      return { ok: true, order: next };
+    },
+    [syncFleet]
   );
 
   const togglePreparedLine = useCallback(
@@ -1184,6 +1357,19 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
         businessName: next.businessName,
         status: next.status,
       }).catch(() => {});
+      // Encerra o ciclo do chat (envio bloqueado; histórico permanece).
+      appendSystemMessage({
+        orderId,
+        peer: 'merchant',
+        text: '✅ Entrega confirmada. Este chat encerrou.',
+      }).catch(() => {});
+      if (order.driverId) {
+        appendSystemMessage({
+          orderId,
+          peer: 'driver',
+          text: '✅ Entrega confirmada. Este chat encerrou.',
+        }).catch(() => {});
+      }
 
       let booked: Order =
         user?.id && !next.driverPlatformUserId
@@ -1347,14 +1533,9 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       if (current.driverId === driver.id) {
         return { ok: true, order: current };
       }
-      if (
-        !isOfferActive(current) ||
-        current.offeredToDriverId !== driver.id
-      ) {
-        return {
-          ok: false,
-          error: 'Esta oferta não é mais sua ou expirou. Aguarde a próxima.',
-        };
+      const allowed = canDriverClaimRide(current, driver.id);
+      if (!allowed.ok) {
+        return { ok: false, error: allowed.error };
       }
       if (driverHasActiveJob(ordersRef.current, driver.id)) {
         return {
@@ -1372,6 +1553,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
         ...profilePatch,
         offeredToDriverId: null,
         offerExpiresAt: null,
+        offerOpenAt: null,
         offerDeclinedBy: [],
         updatedAt: new Date().toISOString(),
       };
@@ -1462,7 +1644,9 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       // Frota na nuvem pode estar online sem entregador autenticado/heartbeat —
       // nesse caso o pedido fica na fila sem oferta. Completa com dispatch local.
       const merged = mergeOrdersPreferNewer(ordersRef.current, remote.orders);
-      const waiting = listDispatchQueue(merged).filter((o) => !isOfferActive(o));
+      const waiting = listDispatchQueue(merged).filter(
+        (o) => !isOfferActive(o) && !isBroadcastOffer(o)
+      );
       if (waiting.length) {
         const patches = await computeFairDispatchPatches(merged);
         if (patches.length) {
@@ -1507,6 +1691,7 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
               ...o,
               offeredToDriverId: null,
               offerExpiresAt: null,
+              offerOpenAt: new Date().toISOString(),
               offerDeclinedBy: declined,
               updatedAt: new Date().toISOString(),
             }
@@ -1548,8 +1733,8 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
 
   const myOrders = useMemo(() => {
     if (!user?.id) return [];
-    return orders.filter((o) => o.userId === user.id);
-  }, [orders, user?.id]);
+    return orders.filter((o) => orderBelongsToUser(o, user));
+  }, [orders, user]);
 
   const activeOrders = useMemo(
     () =>
@@ -1645,6 +1830,8 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
         seedDriverLeagueDemo,
         markOrderPreparing,
         markOrderKitchenReady,
+        markDriverArrivedAtShop,
+        markDriverArrivedAtCustomer,
         togglePreparedLine,
         flagOrderLineUnavailable,
         replaceOrderLine,
@@ -1654,6 +1841,8 @@ export function OrdersProvider({ children }: { children: React.ReactNode }) {
       <ScrollPlaceKeeper />
       {children}
       <CustomerChatWatcher />
+      <CustomerOrderPushWatcher />
+      <CustomerPromoWatcher />
     </OrdersContext.Provider>
   );
 }

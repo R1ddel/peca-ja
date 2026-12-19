@@ -14,6 +14,7 @@ import { pingPlatformDb, platformPersistenceMode } from '@/services/platformStor
 import { handleFleetRequest } from '@/server/fleetHttp';
 import { handlePlatformRequest } from '@/server/platformHttp';
 import { handlePaymentsRequest } from '@/server/paymentsHttp';
+import { handleMediaRequest } from '@/server/mediaHttp';
 import { PRIVACY_POLICY_HTML } from '@/server/privacyPolicy';
 import { APOIADORES_HTML, BENEFICIOS_HTML } from '@/server/apoiadoresPage';
 import {
@@ -25,6 +26,15 @@ import {
   registerPinFailure,
   securityResponseHeaders,
 } from '@/server/security';
+import {
+  getHealthMeta,
+  installProcessGuards,
+  isTransientError,
+  jsonError,
+  markReadyFail,
+  markReadyOk,
+  withRetry,
+} from '@/server/resilience';
 
 function publicPdfPath(fileName: string): string | null {
   const candidates = [
@@ -102,10 +112,15 @@ function applySecHeaders(res: http.ServerResponse) {
 }
 
 assertProductionPersistence();
+installProcessGuards('pecaja-api');
 
 const server = http.createServer(async (req, res) => {
   applySecHeaders(res);
   const corsOk = applyCors(req, res);
+  const requestId =
+    (typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()) ||
+    `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  res.setHeader('X-Request-Id', requestId);
 
   if (req.method === 'OPTIONS') {
     res.writeHead(corsOk ? 204 : 403);
@@ -141,27 +156,81 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // Liveness: processo vivo (Railway / Docker). Não depende do Postgres.
+    if (url.pathname === '/live' || url.pathname === '/healthz') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, live: true, ...getHealthMeta() }));
+      return;
+    }
+
+    // Readiness: Postgres + modos de persistência (deploy / load balancer).
+    if (url.pathname === '/ready') {
+      const fleet = fleetPersistenceMode();
+      const platform = platformPersistenceMode();
+      if (IS_PROD && (fleet !== 'postgres' || platform !== 'postgres')) {
+        markReadyFail();
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, ready: false, reason: 'persistence' }));
+        return;
+      }
+      try {
+        await withRetry(() => pingPlatformDb(), {
+          attempts: 3,
+          baseMs: 200,
+          label: 'ready/db',
+          isFatal: (e) => !isTransientError(e),
+        });
+        markReadyOk();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            ready: true,
+            fleet,
+            platform,
+            payments: !!process.env.MP_ACCESS_TOKEN?.trim(),
+            ...getHealthMeta(),
+          })
+        );
+      } catch {
+        markReadyFail();
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, ready: false, reason: 'db', ...getHealthMeta() }));
+      }
+      return;
+    }
+
     if (url.pathname === '/health' || url.pathname === '/') {
       const fleet = fleetPersistenceMode();
       const platform = platformPersistenceMode();
       if (IS_PROD && (fleet !== 'postgres' || platform !== 'postgres')) {
+        markReadyFail();
         res.writeHead(503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false }));
         return;
       }
 
       try {
-        await pingPlatformDb();
+        await withRetry(() => pingPlatformDb(), {
+          attempts: 3,
+          baseMs: 200,
+          label: 'health/db',
+          isFatal: (e) => !isTransientError(e),
+        });
+        markReadyOk();
       } catch {
+        markReadyFail();
         res.writeHead(503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false }));
         return;
       }
 
-      // Produção: só ok. Staging/local pode pedir ?detail=1
+      // Produção: só ok. Staging/local ou ?detail=1
       const detail =
-        !IS_PROD && (url.searchParams.get('detail') === '1' || url.searchParams.get('detail') === 'true');
-      if (detail) {
+        url.searchParams.get('detail') === '1' ||
+        url.searchParams.get('detail') === 'true' ||
+        (!IS_PROD && url.searchParams.get('detail') !== '0');
+      if (detail && !IS_PROD) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -173,6 +242,7 @@ const server = http.createServer(async (req, res) => {
             payments: !!process.env.MP_ACCESS_TOKEN?.trim(),
             mpConfigured: !!process.env.MP_ACCESS_TOKEN?.trim(),
             time: new Date().toISOString(),
+            ...getHealthMeta(),
           })
         );
         return;
@@ -224,6 +294,10 @@ const server = http.createServer(async (req, res) => {
       req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH'
         ? await readBody(req)
         : '';
+
+    if (handleMediaRequest(req, res, url, raw)) {
+      return;
+    }
 
     const fetchReq = toFetchRequest(req, url, raw);
 
@@ -297,17 +371,26 @@ const server = http.createServer(async (req, res) => {
         platformAction = '';
       }
       if (platformAction === 'login') {
-        const rlIp = checkRateLimit(req, 'login', 5, 60_000);
+        // HQ: boot/retry não pode trancar o CEO por 1h. IP 20/min · e-mail 40/h.
+        const rlIp = checkRateLimit(req, 'login', 20, 60_000);
         const rlMail = platformEmail
-          ? checkKeyedRateLimit(`login-mail:${platformEmail}`, 10, 60 * 60_000)
+          ? checkKeyedRateLimit(`login-mail:${platformEmail}`, 40, 60 * 60_000)
           : { ok: true as const };
         if (!rlIp.ok || !rlMail.ok) {
           const retry = !rlIp.ok ? rlIp.retryAfter : (rlMail as { retryAfter: number }).retryAfter;
+          const mins = Math.max(1, Math.ceil(retry / 60));
           res.writeHead(429, {
             'Content-Type': 'application/json',
             'Retry-After': String(retry),
           });
-          res.end(JSON.stringify({ ok: false, code: 'RATE_LIMIT', message: 'Muitas tentativas. Aguarde.' }));
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: 'RATE_LIMIT',
+              message: `Muitas tentativas. Aguarde ~${mins} min e tente de novo.`,
+              retryAfter: retry,
+            })
+          );
           return;
         }
       }
@@ -361,17 +444,29 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: false, message: 'Not found.' }));
   } catch (err: any) {
-    console.error('[pecaja-api]', err?.message || err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
+    console.error('[pecaja-api]', requestId, err?.message || err);
+    // Transient: 503 + Retry-After para o cliente tentar de novo (não “500 morto”).
+    if (isTransientError(err)) {
+      jsonError(res, 503, {
         ok: false,
-        code: 'SERVER',
-        message: IS_PROD ? 'Erro no servidor.' : err?.message || 'Erro no servidor.',
-      })
-    );
+        code: 'UNAVAILABLE',
+        message: 'Serviço temporariamente indisponível. Tente de novo em instantes.',
+        requestId,
+        retryAfter: 3,
+      });
+      return;
+    }
+    jsonError(res, 500, {
+      ok: false,
+      code: 'SERVER',
+      message: IS_PROD ? 'Erro no servidor. Já registramos e vamos recuperar.' : err?.message || 'Erro no servidor.',
+      requestId,
+    });
   }
 });
+
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 70_000;
 
 server.listen(PORT, HOST, () => {
   const webhookReady = !!(process.env.MP_WEBHOOK_SECRET || '').trim();

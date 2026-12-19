@@ -1,6 +1,11 @@
 # EAS Build: este arquivo SUBSTITUI o .gitignore no upload.
 # Manter espelhado o .gitignore + excluir o que não entra no APK/AAB/IPA.
 
+# CRÍTICO: sem isto o upload inclui o histórico git (~300MB) e o build
+# estoura/ falha cedo (ex.: Install dependencies UNKNOWN_ERROR).
+.git/
+.git/**
+
 # --- espelho do .gitignore ---
 node_modules/
 .expo/
@@ -39,14 +44,17 @@ pecaja-expo-qr.png
 .tmp-extract/
 .tmp-shell-test.txt
 .expo-tunnel.log
+.tmp-eas-log.bin
 
 # --- não vai para Play / Apple ---
 marketing/
 docs/
 equipe-ia/
+estudos/
 tmp-mockups/
 .cursor/
 .claude/
+.vscode/
 agent-transcripts/
 *.md
 !README.md

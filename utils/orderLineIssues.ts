@@ -42,12 +42,14 @@ export function recomputeOrderMoney(
   items: CartItem[]
 ): Pick<Order, 'items' | 'subtotal' | 'total' | 'establishmentAmount' | 'platformFee' | 'driverAmount'> {
   const discount = order.discount ?? 0;
+  const merchantDiscount = order.merchantDiscount ?? 0;
   const subtotal =
     Math.round(items.reduce((s, l) => s + getLineTotal(l), 0) * 100) / 100;
   const itemUnits = countOrderItemUnits(items);
   const platformFee = resolvePlatformFee(itemUnits);
   const total = resolveCustomerTotal(subtotal, order.deliveryFee, discount, platformFee);
-  const establishmentAmount = resolveEstablishmentAmount(subtotal, discount);
+  // Só o cupom da loja reduz o crédito do merchant — clube não.
+  const establishmentAmount = resolveEstablishmentAmount(subtotal, merchantDiscount);
 
   return {
     items,

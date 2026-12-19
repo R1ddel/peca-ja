@@ -3,6 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { BusinessReview } from '@/types';
 import { getAllBusinesses } from '@/data/businesses';
 import { getSimulatedCityLabel } from '@/utils/demoLocation';
+import { sameBusinessId } from '@/utils/orderOwnership';
 
 interface ReviewsContextType {
   reviews: BusinessReview[];
@@ -122,14 +123,14 @@ export function ReviewsProvider({ children }: { children: React.ReactNode }) {
   const getReviewsForBusiness = useCallback(
     (businessId: string) =>
       reviews
-        .filter((r) => r.businessId === businessId)
+        .filter((r) => sameBusinessId(r.businessId, businessId))
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
     [reviews]
   );
 
   const getAverageForBusiness = useCallback(
     (businessId: string) => {
-      const list = reviews.filter((r) => r.businessId === businessId);
+      const list = reviews.filter((r) => sameBusinessId(r.businessId, businessId));
       if (!list.length) return { average: 0, count: 0 };
       const sum = list.reduce((acc, r) => acc + r.rating, 0);
       return { average: Math.round((sum / list.length) * 10) / 10, count: list.length };

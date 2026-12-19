@@ -80,10 +80,12 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
           const saved = await getSavedLogin('customer');
           if (saved?.email) {
             setEmail(saved.email);
+            setPassword(saved.password || '');
             setSaveCredentials(true);
+          } else {
+            setPassword('');
           }
         }
-        setPassword('');
       }
       const h = await platformHealth();
       setApiOnline(h.online);
@@ -95,7 +97,6 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
     setError('');
     setInfo('');
     setRecoverStep('email');
-    setShownCode('');
     setResetCode('');
     setPassword('');
     setConfirmPassword('');
@@ -110,12 +111,12 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
     }
   }, []);
 
-  async function persistEmail(em: string) {
+  async function persistEmail(em: string, pwd?: string) {
     if (mode !== 'login') {
       await clearSavedLogin('customer');
       return;
     }
-    if (saveCredentials) await saveLogin('customer', em);
+    if (saveCredentials) await saveLogin('customer', em, pwd ?? password);
     else await clearSavedLogin('customer');
   }
 
@@ -462,7 +463,7 @@ export function CustomerAuthForm({ initialMode = 'login' }: Props) {
                     <TouchableOpacity
                       onPress={() => {
                         setRecoverStep('email');
-                        setShownCode('');
+                        setResetCode('');
                         setInfo('');
                         setError('');
                       }}

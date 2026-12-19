@@ -721,6 +721,130 @@ export async function handleAdminPlatformAction(
     });
   }
 
+  if (action.action === 'admin_withdrawal_set_amount') {
+    const state0 = await loadAdminView(action);
+    const actor = requireUser(state0, action.token);
+    const gate = requirePerm(actor, 'financial');
+    if (!gate.ok) return gate;
+    const id = String(action.id || '').trim();
+    const amount = Math.round(Number(action.amount) * 100) / 100;
+    if (!id) return { ok: false, code: 'VALIDATION', message: 'id obrigatório.' };
+    if (!Number.isFinite(amount) || amount < 0.01) {
+      return { ok: false, code: 'VALIDATION', message: 'Informe um valor ≥ R$ 0,01.' };
+    }
+    return mutatePlatformState((state) => {
+      const list = [...(state.manualWithdrawals || [])];
+      const idx = list.findIndex((r) => r.id === id);
+      if (idx < 0) {
+        return {
+          state,
+          result: { ok: false as const, code: 'NOT_FOUND', message: 'Saque não encontrado.' },
+        };
+      }
+      const cur = list[idx];
+      if (cur.status !== 'pending') {
+        return {
+          state,
+          result: {
+            ok: false as const,
+            code: 'STATUS',
+            message: `Só dá pra corrigir saque pendente (agora: ${cur.status}).`,
+          },
+        };
+      }
+      const next = {
+        ...cur,
+        amount,
+        note: String(action.reason || cur.note || `Valor corrigido no HQ para R$ ${amount.toFixed(2)}`),
+      };
+      list[idx] = next;
+      let nextState: PlatformState = {
+        ...state,
+        manualWithdrawals: list,
+        ledger: state.ledger.map((e) =>
+          e.id === id && e.kind === 'withdraw' ? { ...e, amount } : e
+        ),
+      };
+      nextState = appendAuditLog(nextState, {
+        ...auditActor(actor!),
+        action: 'withdrawal.set_amount',
+        entityType: 'manual_withdrawal',
+        entityId: id,
+        before: { amount: cur.amount },
+        after: { amount },
+        reason: next.note,
+        result: 'success',
+      });
+      return { state: nextState, result: { ok: true as const, withdrawal: next } };
+    });
+  }
+
+  if (action.action === 'admin_withdrawal_cancel') {
+    const state0 = await loadAdminView(action);
+    const actor = requireUser(state0, action.token);
+    const gate = requirePerm(actor, 'financial');
+    if (!gate.ok) return gate;
+    const id = String(action.id || '').trim();
+    if (!id) return { ok: false, code: 'VALIDATION', message: 'id obrigatório.' };
+
+    return mutatePlatformState((state) => {
+      const list = [...(state.manualWithdrawals || [])];
+      const idx = list.findIndex((r) => r.id === id);
+      if (idx < 0) {
+        return {
+          state,
+          result: { ok: false as const, code: 'NOT_FOUND', message: 'Saque não encontrado.' },
+        };
+      }
+      const cur = list[idx];
+      if (cur.status !== 'pending') {
+        return {
+          state,
+          result: {
+            ok: false as const,
+            code: 'STATUS',
+            message: `Saque já está ${cur.status}.`,
+          },
+        };
+      }
+      const next = {
+        ...cur,
+        status: 'cancelled' as const,
+        note: String(action.reason || cur.note || 'Cancelado no HQ'),
+      };
+      list[idx] = next;
+      // Estorna o débito do ledger se havia valor (saque R$ 0 não mexe).
+      const ledger = [...state.ledger];
+      if (cur.amount >= 0.01) {
+        ledger.push({
+          id: `wd_cancel_${id}_${Date.now()}`,
+          ownerType: cur.ownerType,
+          ownerId: cur.ownerId,
+          kind: 'credit' as const,
+          amount: cur.amount,
+          note: `Estorno saque cancelado ${id}`,
+          createdAt: new Date().toISOString(),
+          actorUserId: actor!.id,
+        });
+      }
+      let nextState: PlatformState = {
+        ...state,
+        manualWithdrawals: list,
+        ledger,
+      };
+      nextState = appendAuditLog(nextState, {
+        ...auditActor(actor!),
+        action: 'withdrawal.cancel',
+        entityType: 'manual_withdrawal',
+        entityId: id,
+        after: { amount: cur.amount, status: 'cancelled' },
+        reason: next.note,
+        result: 'success',
+      });
+      return { state: nextState, result: { ok: true as const, withdrawal: next } };
+    });
+  }
+
   if (action.action === 'admin_withdrawal_mark_paid') {
     const state0 = await loadAdminView(action);
     const actor = requireUser(state0, action.token);
@@ -749,6 +873,16 @@ export async function handleAdminPlatformAction(
             ok: false as const,
             code: 'STATUS',
             message: `Saque está ${cur.status}.`,
+          },
+        };
+      }
+      if (!(Number(cur.amount) >= 0.01)) {
+        return {
+          state,
+          result: {
+            ok: false as const,
+            code: 'AMOUNT',
+            message: 'Valor está R$ 0,00. Corrija o valor no HQ antes de marcar como pago.',
           },
         };
       }
@@ -876,14 +1010,20 @@ export async function handleAdminPlatformAction(
     if (!gate.ok) return gate;
     const input = action.application;
     let mirrored: PartnerApplicationRecord | null = null;
+    let wasNew = false;
+    let becameApproved = false;
     const out = await mutatePlatformState((state) => {
       const now = new Date().toISOString();
       const id = input.id || newId('app');
       const idx = (state.applications || []).findIndex((a) => a.id === id);
+      const prevStatus = idx >= 0 ? state.applications[idx].status : null;
+      const nextStatus = input.status || 'pending';
+      wasNew = idx < 0;
+      becameApproved = nextStatus === 'approved' && prevStatus !== 'approved';
       const base: PartnerApplicationRecord = {
         id,
         role: input.role,
-        status: input.status || 'pending',
+        status: nextStatus,
         pipelineStage: input.pipelineStage,
         city: input.city,
         name: input.name,
@@ -917,7 +1057,28 @@ export async function handleAdminPlatformAction(
       mirrored = base;
       return { state: nextState, result: { ok: true as const, application: base } };
     });
-    if (out?.ok && mirrored) await dualWriteApplicationSafe(mirrored);
+    if (out?.ok && mirrored) {
+      await dualWriteApplicationSafe(mirrored);
+      if (mirrored.role === 'merchant' || mirrored.role === 'driver') {
+        const { sendPartnerWelcomeEmail } = await import('@/services/resetMail');
+        if (wasNew) {
+          void sendPartnerWelcomeEmail({
+            email: String(mirrored.email).trim().toLowerCase(),
+            name: mirrored.name || mirrored.businessName,
+            role: mirrored.role,
+            kind: 'received',
+          });
+        }
+        if (becameApproved) {
+          void sendPartnerWelcomeEmail({
+            email: String(mirrored.email).trim().toLowerCase(),
+            name: mirrored.name || mirrored.businessName,
+            role: mirrored.role,
+            kind: 'active',
+          });
+        }
+      }
+    }
     return out;
   }
 
@@ -968,7 +1129,21 @@ export async function handleAdminPlatformAction(
       mirrored = next;
       return { state: nextState, result: { ok: true as const, application: next } };
     });
-    if (out?.ok && mirrored) await dualWriteApplicationSafe(mirrored);
+    if (out?.ok && mirrored) {
+      await dualWriteApplicationSafe(mirrored);
+      if (
+        action.status === 'approved' &&
+        (mirrored.role === 'merchant' || mirrored.role === 'driver')
+      ) {
+        const { sendPartnerWelcomeEmail } = await import('@/services/resetMail');
+        void sendPartnerWelcomeEmail({
+          email: String(mirrored.email).trim().toLowerCase(),
+          name: mirrored.name,
+          role: mirrored.role,
+          kind: 'active',
+        });
+      }
+    }
     return out;
   }
 
@@ -977,23 +1152,56 @@ export async function handleAdminPlatformAction(
     if (!app?.id || !app.role || !app.email) {
       return { ok: false, code: 'VALIDATION', message: 'application inválida.' };
     }
-    return mutatePlatformState((state) => {
+    const out = await mutatePlatformState((state) => {
       const idx = (state.applications || []).findIndex((a) => a.id === app.id);
       const now = new Date().toISOString();
+      const isNew = idx < 0;
+      const prevStatus = idx >= 0 ? state.applications[idx].status : null;
+      const prev = idx >= 0 ? state.applications[idx] : null;
       const next = {
         ...app,
+        name: app.name || app.businessName || prev?.name || '',
         updatedAt: now,
-        createdAt: idx >= 0 ? state.applications[idx].createdAt : app.createdAt || now,
+        createdAt: prev?.createdAt || app.createdAt || now,
       };
+      const becameApproved =
+        next.status === 'approved' && prevStatus !== 'approved';
       const applications =
         idx >= 0
           ? state.applications.map((a, i) => (i === idx ? { ...a, ...next } : a))
           : [next, ...(state.applications || [])];
       return {
         state: { ...state, applications },
-        result: { ok: true as const, application: next },
+        result: { ok: true as const, application: next, isNew, becameApproved },
       };
     });
+    if (
+      out &&
+      typeof out === 'object' &&
+      (out as { ok?: boolean }).ok &&
+      (app.role === 'merchant' || app.role === 'driver')
+    ) {
+      const { sendPartnerWelcomeEmail } = await import('@/services/resetMail');
+      const email = String(app.email).trim().toLowerCase();
+      const name = app.name || app.businessName;
+      if ((out as { isNew?: boolean }).isNew) {
+        void sendPartnerWelcomeEmail({
+          email,
+          name,
+          role: app.role,
+          kind: 'received',
+        });
+      }
+      if ((out as { becameApproved?: boolean }).becameApproved) {
+        void sendPartnerWelcomeEmail({
+          email,
+          name,
+          role: app.role,
+          kind: 'active',
+        });
+      }
+    }
+    return out;
   }
 
   if (action.action === 'admin_list_cities') {

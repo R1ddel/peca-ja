@@ -93,6 +93,36 @@ export async function alertMerchantCustomerChat(opts: {
   });
 }
 
+/**
+ * Crédito na carteira veio líquido de cupom da loja — avisa o comerciante.
+ */
+export async function alertMerchantCouponDiscountCredit(opts: {
+  orderId: string;
+  shopOrderNumber?: number;
+  creditedAmount: number;
+  couponCode?: string | null;
+  discountValue: number;
+}): Promise<void> {
+  const label =
+    opts.shopOrderNumber != null
+      ? `#${opts.shopOrderNumber}`
+      : `#${opts.orderId.slice(-6).toUpperCase()}`;
+  const credit = opts.creditedAmount.toFixed(2).replace('.', ',');
+  const discount = opts.discountValue.toFixed(2).replace('.', ',');
+  const code = (opts.couponCode || '').trim().toUpperCase();
+
+  if (!(await ensureNotifPermission())) return;
+
+  await notifyOrderUpdate({
+    title: `💰 Crédito do pedido ${label}`,
+    body: code
+      ? `Você recebeu R$ ${credit} (já com o cupom ${code}: −R$ ${discount}). O desconto saiu da sua parte — taxa Peça Já e frete não mudam.`
+      : `Você recebeu R$ ${credit} (já com desconto da sua promoção: −R$ ${discount}). O desconto saiu da sua parte — taxa Peça Já e frete não mudam.`,
+    orderId: opts.orderId,
+    type: 'order',
+  });
+}
+
 export function merchantAlertStorageKey(businessId: string) {
   return `${SEEN_KEY_PREFIX}${businessId}`;
 }

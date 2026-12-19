@@ -37,6 +37,8 @@ type Body = {
   businessDeliveryFee?: number | null;
   deliveryFeeOverride?: number;
   discount?: number;
+  merchantDiscount?: number;
+  platformDiscount?: number;
   merchantAbsorbsDelivery?: number;
   itemUnits?: number;
   kind?: 'credit' | 'debit';
@@ -264,6 +266,8 @@ export async function POST(request: Request) {
     const split = buildSplit(subtotal, body.businessDeliveryFee, {
       deliveryFeeOverride: body.deliveryFeeOverride,
       discount: body.discount,
+      merchantDiscount: body.merchantDiscount,
+      platformDiscount: body.platformDiscount,
       merchantAbsorbsDelivery: body.merchantAbsorbsDelivery,
       itemUnits: body.itemUnits,
       purpose: isSubscription ? 'subscription' : 'order',
@@ -399,7 +403,9 @@ export async function POST(request: Request) {
         );
         const local = approvedTestCharge({
           chargeAmount,
-          split: { ...split, customerTotal: chargeAmount, platformAmount: chargeAmount },
+          split: isSubscription
+            ? { ...split, customerTotal: chargeAmount, platformAmount: chargeAmount }
+            : split,
           orderDraftId: body.orderDraftId!,
           businessId: body.businessId!,
           businessName: body.businessName!,
@@ -489,7 +495,9 @@ export async function POST(request: Request) {
               id: String(payment.id),
               status: 'paid',
               amount: chargeAmount,
-              split: { ...split, customerTotal: chargeAmount },
+              split: isSubscription
+                ? { ...split, customerTotal: chargeAmount }
+                : split,
               settlement: settlementPublic,
               paidAt: payment.date_approved || new Date().toISOString(),
               mpPaymentId: String(payment.id),
@@ -624,7 +632,9 @@ export async function POST(request: Request) {
           id: created.id,
           status: created.status,
           amount: chargeAmount,
-          split: { ...split, customerTotal: chargeAmount },
+          split: isSubscription
+            ? { ...split, customerTotal: chargeAmount }
+            : split,
           settlement: settlementPublic,
           paidAt: created.paidAt,
           mpPaymentId: created.id,
@@ -695,7 +705,9 @@ export async function POST(request: Request) {
         id: String(payment.id),
         status,
         amount: chargeAmount,
-        split: { ...split, customerTotal: chargeAmount },
+        split: isSubscription
+          ? { ...split, customerTotal: chargeAmount }
+          : split,
         settlement: settlementPublic,
         paidAt:
           status === 'paid'

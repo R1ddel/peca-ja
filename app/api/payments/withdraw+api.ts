@@ -70,6 +70,38 @@ export async function POST(request: Request) {
       }
 
       const payoutId = String(body.payoutId);
+
+      // Fila manual (HQ): status vem do mark_paid — não consulta MP Payouts.
+      const manual = (state.manualWithdrawals || []).find((r) => r.id === payoutId);
+      if (manual) {
+        const owns =
+          manual.ownerType === 'driver'
+            ? manual.ownerId === session.userId
+            : state.shops.some(
+                (s) => s.businessId === manual.ownerId && s.ownerUserId === session.userId
+              );
+        if (!owns) {
+          return Response.json(
+            { ok: false, code: 'AUTH', message: 'Saque de outro titular.' },
+            { status: 403 }
+          );
+        }
+        const mapped =
+          manual.status === 'paid'
+            ? 'paid'
+            : manual.status === 'cancelled'
+              ? 'failed'
+              : 'pending';
+        return Response.json({
+          ok: true,
+          payoutId,
+          status: mapped,
+          entryId: manual.id,
+          manual: true,
+          amount: manual.amount,
+        });
+      }
+
       const status = await getPixPayout(payoutId);
 
       const linked = state.ledger.find(
@@ -192,15 +224,24 @@ export async function POST(request: Request) {
 
     const balance = ledgerBalance(state, ownerType, ownerId);
     const amount = Math.min(requested, Math.round(balance * 100) / 100);
-    if (amount < minWithdraw) {
+    // Piso absoluto: com minWithdraw=0 (teste) ainda não pode enfileirar R$ 0,00 no HQ.
+    if (amount < 0.01) {
       return Response.json(
         {
           ok: false,
           code: 'BALANCE',
           message:
-            amount < 0.01
-              ? 'Saldo insuficiente no ledger.'
-              : `Saldo insuficiente para o mínimo de R$ ${formatBrl(minWithdraw)}.`,
+            'Saldo insuficiente no ledger da nuvem. O frete ainda não espelhou — tente de novo em instantes.',
+        },
+        { status: 400 }
+      );
+    }
+    if (amount + 1e-9 < minWithdraw) {
+      return Response.json(
+        {
+          ok: false,
+          code: 'BALANCE',
+          message: `Saldo insuficiente para o mínimo de R$ ${formatBrl(minWithdraw)}.`,
         },
         { status: 400 }
       );

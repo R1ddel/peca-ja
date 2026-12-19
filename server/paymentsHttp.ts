@@ -30,6 +30,37 @@ function norm(pathname: string): string {
  * Retorna null se o path não for de pagamentos.
  */
 export async function handlePaymentsRequest(request: Request): Promise<Response | null> {
+  try {
+    return await dispatchPayments(request);
+  } catch (err: any) {
+    console.error('[payments]', err?.message || err);
+    const msg = String(err?.message || err || '').toLowerCase();
+    const code = String(err?.code || '');
+    const transient =
+      code === 'MP_NETWORK' ||
+      msg.includes('timeout') ||
+      msg.includes('econnreset') ||
+      msg.includes('fetch failed') ||
+      (msg.includes('mercado pago') && msg.includes('network')) ||
+      msg.includes('503') ||
+      msg.includes('502');
+    return json(
+      {
+        ok: false,
+        code: transient ? 'UNAVAILABLE' : 'SERVER',
+        message: transient
+          ? 'Pagamentos temporariamente indisponíveis. Tente de novo em instantes.'
+          : process.env.NODE_ENV === 'production'
+            ? 'Erro no pagamento. Já registramos — tente de novo.'
+            : err?.message || 'Erro no pagamento.',
+        retryAfter: transient ? 3 : undefined,
+      },
+      transient ? 503 : 500
+    );
+  }
+}
+
+async function dispatchPayments(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   const path = norm(url.pathname);
   const method = (request.method || 'GET').toUpperCase();

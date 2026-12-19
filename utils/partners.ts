@@ -18,6 +18,7 @@ import {
   platformMe,
   platformRegister,
   platformSyncDriverApplication,
+  platformSyncPartnerApplication,
 } from '@/services/platformClient';
 
 export type PartnerRole = 'merchant' | 'driver';
@@ -276,7 +277,37 @@ export async function submitMerchantApplication(
 
   await saveAll([application, ...list]);
   await AsyncStorage.setItem(LAST_MERCHANT_KEY, application.id);
+  void pushMerchantApplicationToCloud(application);
   return { ok: true, application };
+}
+
+/** Espelha o cadastro do comerciante na API (e-mail Resend de boas-vindas / ativo). */
+async function pushMerchantApplicationToCloud(app: MerchantApplication): Promise<void> {
+  try {
+    await platformSyncPartnerApplication({
+      id: app.id,
+      role: 'merchant',
+      status: app.status,
+      name: app.ownerName || app.businessName,
+      email: app.email,
+      phone: app.phone,
+      businessName: app.businessName,
+      city: app.city,
+      document: app.document,
+      notes: app.notes,
+      createdAt: app.createdAt,
+      updatedAt: app.updatedAt,
+      raw: {
+        category: app.category,
+        address: app.address,
+        paymentStatus: app.paymentStatus,
+        termsStatus: app.termsStatus,
+        plan: app.plan,
+      },
+    });
+  } catch {
+    /* offline: cadastro local segue; e-mail quando a nuvem sincronizar */
+  }
 }
 
 export function hasAcceptedDriverTerms(app: DriverApplication): boolean {
@@ -978,8 +1009,13 @@ export async function acceptMerchantTerms(
 /** Libera painel só com assinatura vigente + termo. */
 async function maybeUnlockMerchant(app: MerchantApplication): Promise<MerchantApplication> {
   if (isMerchantSubscriptionActive(app) && app.termsStatus === 'accepted' && app.plan) {
+    const wasApproved = app.status === 'approved';
     const unlocked = await patchMerchant(app.id, { status: 'approved' });
-    return unlocked ?? { ...app, status: 'approved' };
+    const next = unlocked ?? { ...app, status: 'approved' as const };
+    if (!wasApproved && next.status === 'approved') {
+      void pushMerchantApplicationToCloud(next);
+    }
+    return next;
   }
   return app;
 }

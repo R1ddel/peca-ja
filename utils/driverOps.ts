@@ -119,6 +119,8 @@ export function statusLabelPt(status: string): string {
     saiu_entrega: 'Em rota',
     entregue: 'Entregue',
     cancelado: 'Cancelado',
+    chegou_loja: 'Chegou na loja',
+    chegou_cliente: 'Chegou no cliente',
   };
   return map[status] || status;
 }

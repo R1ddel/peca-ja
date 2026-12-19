@@ -321,7 +321,14 @@ export function PaymentScreen({
               <>
                 <View style={styles.amountCard}>
                   <Text style={styles.amountLabel}>Total a pagar</Text>
-                  <Text style={styles.amountValue}>{formatPrice(charge.amount)}</Text>
+                  <Text style={styles.amountValue}>
+                    {formatPrice(
+                      !isSubscription &&
+                        Number(charge.split?.customerTotal) > 0
+                        ? Number(charge.split.customerTotal)
+                        : charge.amount
+                    )}
+                  </Text>
                   {charge.amount <= 0.01 && (
                     <Text style={styles.testAmountNote}>Modo teste · R$ 0,01</Text>
                   )}
@@ -418,34 +425,34 @@ export function PaymentScreen({
   );
 }
 
+/**
+ * Cliente vê só 2 linhas: comerciante (com taxa Peça Já embutida) + entregador.
+ * platformAmount / platformFee seguem no `charge.split` — nunca como linha na UI.
+ */
 function SplitBreakdown({ split }: { split: PaymentSplit }) {
+  const merchantShown = Math.max(
+    0,
+    Math.round(
+      (Number(split.merchantAmount) + Number(split.platformAmount || split.platformFee || 0)) *
+        100
+    ) / 100
+  );
+  const driverShown = Math.max(0, Number(split.driverAmount) || 0);
+
   return (
     <View style={styles.splitCard}>
-      <Text style={styles.splitTitle}>Divisão do pagamento (split)</Text>
-      <SplitRow
-        icon="phone-portrait-outline"
-        label="Taxa Peça Já (plataforma)"
-        value={formatPrice(split.platformAmount)}
-        tone="platform"
-      />
+      <Text style={styles.splitTitle}>Resumo do pagamento</Text>
       <SplitRow
         icon="storefront-outline"
         label="Comerciante"
-        value={formatPrice(split.merchantAmount)}
+        value={formatPrice(merchantShown)}
         tone="merchant"
       />
       <SplitRow
         icon="bicycle-outline"
         label="Entregador"
-        value={formatPrice(split.driverAmount)}
+        value={formatPrice(driverShown)}
         tone="driver"
-      />
-      <View style={styles.splitDivider} />
-      <SplitRow
-        icon="wallet-outline"
-        label="Total do cliente"
-        value={formatPrice(split.customerTotal)}
-        bold
       />
     </View>
   );

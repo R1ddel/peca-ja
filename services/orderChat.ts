@@ -18,6 +18,11 @@ import { getPlatformToken } from '@/services/platformSession';
 export type ChatPeer = 'driver' | 'merchant' | 'driver_merchant';
 export type ChatSender = 'customer' | 'driver' | 'merchant' | 'system';
 
+/** Chat ao vivo só enquanto o pedido não terminou. */
+export function isOrderChatLive(status: string | undefined | null): boolean {
+  return !!status && status !== 'entregue' && status !== 'cancelado';
+}
+
 export type ChatMessage = {
   id: string;
   orderId: string;
@@ -503,10 +508,15 @@ export async function sendCustomerMessage(opts: {
   orderId: string;
   peer: ChatPeer;
   text: string;
+  /** Status atual — bloqueia envio se entregue/cancelado. */
+  orderStatus?: string;
 }): Promise<ChatMessage[]> {
   const text = opts.text.trim();
   const p = resolveChatPeer(opts.peer);
   if (!text) return loadChat(opts.orderId, p);
+  if (opts.orderStatus && !isOrderChatLive(opts.orderStatus)) {
+    return loadChat(opts.orderId, p);
+  }
 
   const msg: ChatMessage = {
     id: newMsgId(),
@@ -524,10 +534,14 @@ export async function sendMerchantMessage(opts: {
   orderId: string;
   peer: ChatPeer;
   text: string;
+  orderStatus?: string;
 }): Promise<ChatMessage[]> {
   const text = opts.text.trim();
   const p = resolveChatPeer(opts.peer);
   if (!text) return loadChat(opts.orderId, p);
+  if (opts.orderStatus && !isOrderChatLive(opts.orderStatus)) {
+    return loadChat(opts.orderId, p);
+  }
 
   const msg: ChatMessage = {
     id: newMsgId(),
@@ -545,10 +559,14 @@ export async function sendDriverMessage(opts: {
   orderId: string;
   peer?: ChatPeer;
   text: string;
+  orderStatus?: string;
 }): Promise<ChatMessage[]> {
   const text = opts.text.trim();
   const p = resolveChatPeer(opts.peer ?? 'driver');
   if (!text) return loadChat(opts.orderId, p);
+  if (opts.orderStatus && !isOrderChatLive(opts.orderStatus)) {
+    return loadChat(opts.orderId, p);
+  }
 
   const msg: ChatMessage = {
     id: newMsgId(),
@@ -661,8 +679,18 @@ function threadMsgs(
  * Mensagens do cliente ou entregador ainda não vistas pelo comércio
  * (chat loja↔cliente e chat da entrega).
  */
+function orderHasAssignedDriver(order: {
+  driverId?: string | null;
+  driverName?: string | null;
+}): boolean {
+  const id = order.driverId || '';
+  const mock = /^driver_\d+$/i.test(id) || id.startsWith('driver_');
+  if (id && !mock) return true;
+  return !!order.driverName;
+}
+
 export async function listMerchantChatAlerts(
-  orders: { id: string; status: string; driverName?: string }[]
+  orders: { id: string; status: string; driverId?: string | null; driverName?: string }[]
 ): Promise<MerchantChatAlert[]> {
   await syncChatsFromCloud(orders.map((o) => o.id));
   const store = await loadStoreLocal();
@@ -673,7 +701,7 @@ export async function listMerchantChatAlerts(
   const alerts: MerchantChatAlert[] = [];
 
   for (const order of active) {
-    const peers: Array<'merchant' | 'driver'> = order.driverName
+    const peers: Array<'merchant' | 'driver'> = orderHasAssignedDriver(order)
       ? ['merchant', 'driver']
       : ['merchant'];
 
@@ -701,7 +729,7 @@ export async function listMerchantChatAlerts(
 
 /** Quantidade de threads com mensagem não lida (cliente ou entregador). */
 export async function countMerchantUnread(
-  orders: { id: string; status: string; driverName?: string }[]
+  orders: { id: string; status: string; driverId?: string | null; driverName?: string }[]
 ): Promise<number> {
   const alerts = await listMerchantChatAlerts(orders);
   return alerts.length;
@@ -715,6 +743,7 @@ export async function listMerchantThreads(
   orders: {
     id: string;
     status: string;
+    driverId?: string | null;
     driverName?: string;
     businessName: string;
   }[],
@@ -736,7 +765,7 @@ export async function listMerchantThreads(
 
     const drvMsgs = threadMsgs(store, order.id, 'driver');
     const lastDrv = drvMsgs[drvMsgs.length - 1];
-    const hasDriverThread = !!order.driverName || drvMsgs.length > 0;
+    const hasDriverThread = orderHasAssignedDriver(order) || drvMsgs.length > 0;
 
     if (isClosed) {
       if (!includeHistory) continue;

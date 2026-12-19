@@ -9,11 +9,11 @@ type Props = {
   label?: string;
 };
 
-/** Checkbox “Salvar login” para telas de autenticação. */
+/** Checkbox “Lembrar de mim” — e-mail + senha neste aparelho. */
 export function SaveLoginToggle({
   checked,
   onChange,
-  label = 'Lembrar meu e-mail neste aparelho',
+  label = 'Lembrar de mim',
 }: Props) {
   return (
     <TouchableOpacity
@@ -29,7 +29,9 @@ export function SaveLoginToggle({
       </View>
       <View style={styles.textCol}>
         <Text style={styles.label}>{label}</Text>
-        <Text style={styles.hint}>A senha não fica salva</Text>
+        <Text style={styles.hint}>
+          Na próxima abertura, e-mail e senha já vêm preenchidos neste aparelho.
+        </Text>
       </View>
     </TouchableOpacity>
   );

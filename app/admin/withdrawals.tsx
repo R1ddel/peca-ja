@@ -1,6 +1,6 @@
 /**
- * Fila de saques manuais — fluxo guiado anti-duplicidade.
- * Regra de ouro: um Pix por código. Pagou? Marca. Marcou? Nunca mais paga.
+ * Fila de saques manuais — caminho curto:
+ * 1) Copiar chave  2) Pagar no MP  3) Marcar pago
  */
 import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, RefreshControl, TouchableOpacity, TextInput } from 'react-native';
@@ -9,7 +9,9 @@ import * as Clipboard from 'expo-clipboard';
 import { useAdminGate } from '@/app/admin/_useAdminGate';
 import { getPlatformToken } from '@/services/platformSession';
 import {
+  platformAdminWithdrawalCancel,
   platformAdminWithdrawalMarkPaid,
+  platformAdminWithdrawalSetAmount,
   platformAdminWithdrawalsList,
 } from '@/services/platformClient';
 import { formatPrice } from '@/data/businesses';
@@ -34,35 +36,48 @@ type Row = {
   label?: string;
 };
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+type OwnerTab = 'driver' | 'merchant';
 
 function codeOf(id: string) {
   return id.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase();
 }
-function isToday(iso?: string) {
-  if (!iso) return false;
-  return new Date(iso).toDateString() === new Date().toDateString();
+function fmtShort(iso?: string) {
+  if (!iso) return '';
+  return new Date(iso).toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
-function fmtDate(iso?: string) {
-  return iso ? new Date(iso).toLocaleString('pt-BR') : '';
+function parseBrl(raw: string): number {
+  const n = Number(
+    String(raw || '')
+      .replace(/\s/g, '')
+      .replace(/R\$/gi, '')
+      .replace(/\./g, '')
+      .replace(',', '.')
+  );
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
 }
 
-type OwnerTab = 'driver' | 'merchant' | 'all';
-type StatusFilter = 'pending' | 'paid' | 'all';
+/** Valor pra colar no MP/bancos BR — vírgula. `5.00` vira 500 neles. */
+function brlPaste(amount: number): string {
+  return amount.toFixed(2).replace('.', ',');
+}
 
 export default function AdminWithdrawalsScreen() {
   const { ok, isLoading: gateLoading, isWeb } = useAdminGate();
   const [rows, setRows] = useState<Row[]>([]);
   const [ownerTab, setOwnerTab] = useState<OwnerTab>('driver');
-  const [filter, setFilter] = useState<StatusFilter>('pending');
+  const [showPaid, setShowPaid] = useState(false);
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
-  const [confirmId, setConfirmId] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState('');
-  const [checked, setChecked] = useState(false);
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [fixAmount, setFixAmount] = useState('5,00');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -90,55 +105,31 @@ export default function AdminWithdrawalsScreen() {
     }, [ok, load])
   );
 
-  const scoped = useMemo(
-    () => (ownerTab === 'all' ? rows : rows.filter((r) => r.ownerType === ownerTab)),
-    [rows, ownerTab]
-  );
-
   const pending = useMemo(
     () =>
-      scoped
-        .filter((r) => r.status === 'pending')
+      rows
+        .filter((r) => r.status === 'pending' && r.ownerType === ownerTab)
         .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()),
-    [scoped]
+    [rows, ownerTab]
   );
   const paid = useMemo(
     () =>
-      scoped
-        .filter((r) => r.status === 'paid')
-        .sort((a, b) => new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime()),
-    [scoped]
+      rows
+        .filter((r) => r.status === 'paid' && r.ownerType === ownerTab)
+        .sort((a, b) => new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime())
+        .slice(0, 12),
+    [rows, ownerTab]
   );
 
-  const pendingDrivers = rows.filter((r) => r.status === 'pending' && r.ownerType === 'driver');
-  const pendingMerchants = rows.filter((r) => r.status === 'pending' && r.ownerType === 'merchant');
-  const paidToday = paid.filter((r) => isToday(r.paidAt));
+  const current = useMemo(() => {
+    if (!pending.length) return null;
+    if (pickedId) return pending.find((r) => r.id === pickedId) || pending[0];
+    return pending[0];
+  }, [pending, pickedId]);
+
   const pendingTotal = pending.reduce((s, r) => s + r.amount, 0);
-  const paidTodayTotal = paidToday.reduce((s, r) => s + r.amount, 0);
-  const driverPendingTotal = pendingDrivers.reduce((s, r) => s + r.amount, 0);
-  const merchantPendingTotal = pendingMerchants.reduce((s, r) => s + r.amount, 0);
-
-  /** Pago nas últimas 24h para o mesmo dono — alerta de possível duplicidade. */
-  function recentPaidFor(row: Row) {
-    const now = Date.now();
-    return rows
-      .filter((r) => r.status === 'paid')
-      .filter(
-        (p) =>
-          p.ownerId === row.ownerId &&
-          p.ownerType === row.ownerType &&
-          now - new Date(p.paidAt || 0).getTime() < DAY_MS
-      );
-  }
-
-  const visible: Row[] = filter === 'pending' ? pending : filter === 'paid' ? paid : [...pending, ...paid];
-  const activeId = openId ?? pending[0]?.id ?? null;
-
-  function switchOwner(tab: OwnerTab) {
-    setOwnerTab(tab);
-    setOpenId(null);
-    resetConfirm();
-  }
+  const driverCount = rows.filter((r) => r.status === 'pending' && r.ownerType === 'driver').length;
+  const merchantCount = rows.filter((r) => r.status === 'pending' && r.ownerType === 'merchant').length;
 
   async function copyText(label: string, value: string) {
     try {
@@ -149,13 +140,60 @@ export default function AdminWithdrawalsScreen() {
     }
   }
 
-  function resetConfirm() {
-    setConfirmId(null);
-    setReceipt('');
-    setChecked(false);
+  async function copyPixPack(row: Row) {
+    const code = codeOf(row.id);
+    const valor = brlPaste(row.amount);
+    const pack = [
+      row.pixKey,
+      '',
+      `Valor: ${valor}`,
+      `Nome: ${row.holderName}`,
+      `Desc: PECAJA ${code}`,
+    ].join('\n');
+    try {
+      await Clipboard.setStringAsync(pack);
+      setMsg(`Chave + valor (${valor}) copiados. Cole no Mercado Pago.`);
+    } catch {
+      setMsg(pack);
+    }
   }
 
-  async function markPaid(row: Row) {
+  async function copyValorOnly(row: Row) {
+    const valor = brlPaste(row.amount);
+    await copyText('Valor', valor);
+  }
+
+  async function fixZeroAmount(row: Row) {
+    if (busyId) return;
+    const amount = parseBrl(fixAmount);
+    if (amount < 0.01) {
+      setErr('Informe o valor (ex.: 5,00).');
+      return;
+    }
+    setBusyId(row.id);
+    setErr('');
+    setMsg('');
+    try {
+      const token = await getPlatformToken();
+      if (!token) return;
+      const res = await platformAdminWithdrawalSetAmount(
+        token,
+        row.id,
+        amount,
+        'Correção HQ: valor era R$ 0'
+      );
+      if (!res?.ok) {
+        setErr((res as any)?.message || 'Falha ao corrigir valor.');
+        return;
+      }
+      setMsg(`Valor corrigido para ${formatPrice(amount)}.`);
+      await load();
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function cancelRow(row: Row) {
     if (busyId) return;
     setBusyId(row.id);
     setErr('');
@@ -163,19 +201,40 @@ export default function AdminWithdrawalsScreen() {
     try {
       const token = await getPlatformToken();
       if (!token) return;
-      const res = await platformAdminWithdrawalMarkPaid(
-        token,
-        row.id,
-        'Pix manual no app MP',
-        receipt.trim() || undefined
-      );
+      const res = await platformAdminWithdrawalCancel(token, row.id, 'Cancelado no HQ');
+      if (!res?.ok) {
+        setErr((res as any)?.message || 'Falha ao cancelar.');
+        return;
+      }
+      setMsg('Saque cancelado.');
+      setConfirming(false);
+      setPickedId(null);
+      await load();
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function markPaid(row: Row) {
+    if (busyId) return;
+    if (row.amount < 0.01) {
+      setErr('Corriga o valor antes de marcar pago.');
+      return;
+    }
+    setBusyId(row.id);
+    setErr('');
+    setMsg('');
+    try {
+      const token = await getPlatformToken();
+      if (!token) return;
+      const res = await platformAdminWithdrawalMarkPaid(token, row.id, 'Pix manual no MP');
       if (!res?.ok) {
         setErr((res as any)?.message || 'Falha ao marcar.');
         return;
       }
-      setMsg(`Saque ${codeOf(row.id)} marcado como PAGO. Não envie outro Pix para ele.`);
-      resetConfirm();
-      setOpenId(null);
+      setMsg(`Pago · ${formatPrice(row.amount)} pra ${row.holderName}.`);
+      setConfirming(false);
+      setPickedId(null);
       await load();
     } finally {
       setBusyId(null);
@@ -191,10 +250,7 @@ export default function AdminWithdrawalsScreen() {
       contentContainerStyle={hqStyles.content}
       refreshControl={<RefreshControl refreshing={loading} onRefresh={() => void load()} />}
     >
-      <PageHeader
-        title="Saques (Pix manual)"
-        lead="Separe motoboy e comércio. Em cada aba, pague o card PRÓXIMO de cima pra baixo. Um Pix por código — depois de PAGO, nunca mais."
-      />
+      <PageHeader title="Saques" lead="Copiar chave → pagar no MP → marcar pago." />
       <ErrBox message={err} />
       {msg ? (
         <View style={hqStyles.okBox}>
@@ -202,19 +258,25 @@ export default function AdminWithdrawalsScreen() {
         </View>
       ) : null}
 
-      <View style={[hqStyles.row, { marginBottom: 12 }]}>
-        {([
-          ['driver', `Motoboys (${pendingDrivers.length})`],
-          ['merchant', `Comércios (${pendingMerchants.length})`],
-          ['all', 'Todos'],
-        ] as const).map(([k, label]) => (
+      <View style={[hqStyles.row, { marginBottom: 16, gap: 8 }]}>
+        {(
+          [
+            ['driver', `Motoboys (${driverCount})`],
+            ['merchant', `Comércios (${merchantCount})`],
+          ] as const
+        ).map(([k, label]) => (
           <TouchableOpacity
             key={k}
             style={[
               hqStyles.btnGhost,
               ownerTab === k && { borderColor: hq.green, backgroundColor: hq.greenDim },
             ]}
-            onPress={() => switchOwner(k)}
+            onPress={() => {
+              setOwnerTab(k);
+              setPickedId(null);
+              setConfirming(false);
+              setShowPaid(false);
+            }}
           >
             <Text
               style={[
@@ -228,235 +290,195 @@ export default function AdminWithdrawalsScreen() {
         ))}
       </View>
 
-      <View style={[hqStyles.row, { marginBottom: 12 }]}>
-        <View style={[hqStyles.card, { flex: 1, minWidth: 140 }]}>
-          <Text style={hqStyles.kpiValue}>{pendingDrivers.length}</Text>
-          <Text style={hqStyles.kpiLabel}>
-            Motoboys a pagar · {formatPrice(driverPendingTotal)}
-          </Text>
+      {!current ? (
+        <View style={hqStyles.card}>
+          <Text style={hqStyles.h2}>Fila vazia</Text>
+          <Text style={hqStyles.lead}>Nenhum saque pendente nesta aba.</Text>
         </View>
-        <View style={[hqStyles.card, { flex: 1, minWidth: 140 }]}>
-          <Text style={hqStyles.kpiValue}>{pendingMerchants.length}</Text>
-          <Text style={hqStyles.kpiLabel}>
-            Comércios a pagar · {formatPrice(merchantPendingTotal)}
-          </Text>
-        </View>
-        <View style={[hqStyles.card, { flex: 1, minWidth: 140 }]}>
-          <Text style={hqStyles.kpiValue}>{paidToday.length}</Text>
-          <Text style={hqStyles.kpiLabel}>
-            {ownerTab === 'driver'
-              ? 'Motoboys'
-              : ownerTab === 'merchant'
-                ? 'Comércios'
-                : 'Fila'}{' '}
-            pagos hoje · {formatPrice(paidTodayTotal)}
-          </Text>
-        </View>
-      </View>
-
-      <View style={[hqStyles.okBox, { marginBottom: 12 }]}>
-        <Text style={hqStyles.okText}>
-          {ownerTab === 'driver'
-            ? `Fila de MOTOBOYS · ${pending.length} pendente(s) · ${formatPrice(pendingTotal)}`
-            : ownerTab === 'merchant'
-              ? `Fila de COMÉRCIOS · ${pending.length} pendente(s) · ${formatPrice(pendingTotal)}`
-              : `Todas as filas · ${pending.length} pendente(s) · ${formatPrice(pendingTotal)}`}
-        </Text>
-      </View>
-
-      <View style={[hqStyles.row, { marginBottom: 12 }]}>
-        {([
-          ['pending', 'Pendentes'],
-          ['paid', 'Já pagos'],
-          ['all', 'Todos os status'],
-        ] as const).map(([k, label]) => (
-          <TouchableOpacity
-            key={k}
-            style={[hqStyles.btnGhost, filter === k && { borderColor: hq.green }]}
-            onPress={() => {
-              setFilter(k);
-              setOpenId(null);
-              resetConfirm();
-            }}
-          >
-            <Text style={hqStyles.btnGhostText}>{label}</Text>
-          </TouchableOpacity>
-        ))}
-      </View>
-
-      {visible.length === 0 ? (
-        <Text style={hqStyles.empty}>
-          {filter === 'pending'
-            ? ownerTab === 'driver'
-              ? 'Nenhum saque de motoboy pendente. Tudo em dia ✔'
-              : ownerTab === 'merchant'
-                ? 'Nenhum saque de comércio pendente. Tudo em dia ✔'
-                : 'Nenhum saque pendente. Tudo em dia ✔'
-            : 'Nenhum saque neste filtro.'}
-        </Text>
       ) : (
-        visible.map((row) => {
-          const isPending = row.status === 'pending';
-          const isActive = isPending && row.id === activeId;
-          const isConfirming = confirmId === row.id;
-          const dupes = isPending ? recentPaidFor(row) : [];
-          const code = codeOf(row.id);
-          const who = row.displayName || row.ownerId;
-          const description = `PECAJA ${code}`;
-          return (
-            <View
-              key={row.id}
-              style={[
-                hqStyles.card,
-                isActive && { borderColor: hq.green, borderWidth: 2 },
-                !isPending && { opacity: 0.85 },
-              ]}
-            >
-              <View style={[hqStyles.row, { justifyContent: 'space-between', marginBottom: 8 }]}>
-                <Text style={hqStyles.h2}>
-                  {row.ownerType === 'driver' ? 'Entregador' : 'Comércio'} · {who}
-                </Text>
-                <StatusPill
-                  label={isPending ? (isActive ? 'PRÓXIMO' : 'Na fila') : row.status === 'paid' ? 'PAGO' : row.status}
-                  tone={isPending ? 'amber' : row.status === 'paid' ? 'green' : 'muted'}
-                />
+        <View
+          style={[
+            hqStyles.card,
+            { borderColor: hq.green, borderWidth: 2, gap: 12, paddingVertical: 18 },
+          ]}
+        >
+          <View style={[hqStyles.row, { justifyContent: 'space-between', alignItems: 'center' }]}>
+            <Text style={hqStyles.kpiLabel}>
+              {pending.length} na fila · {formatPrice(pendingTotal)}
+            </Text>
+            <StatusPill label="PAGAR AGORA" tone="amber" />
+          </View>
+
+          <Text style={[hqStyles.h2, { fontSize: 18 }]}>
+            {current.ownerType === 'driver' ? 'Motoboy' : 'Loja'} ·{' '}
+            {current.displayName || current.holderName}
+          </Text>
+          <Text style={[hqStyles.kpiValue, { fontSize: 40, marginBottom: 0 }]}>
+            {formatPrice(current.amount)}
+          </Text>
+          <Text style={hqStyles.lead}>
+            {current.holderName} · {current.pixKeyType} · {fmtShort(current.createdAt)}
+          </Text>
+
+          {current.amount < 0.01 ? (
+            <View style={[hqStyles.errBox, { gap: 8 }]}>
+              <Text style={hqStyles.errText}>Valor zerado — corrija antes de pagar.</Text>
+              <TextInput
+                style={hqStyles.input}
+                value={fixAmount}
+                onChangeText={setFixAmount}
+                placeholder="5,00"
+                placeholderTextColor={hq.muted}
+                keyboardType="decimal-pad"
+              />
+              <View style={[hqStyles.row, { gap: 8 }]}>
+                <TouchableOpacity
+                  style={hqStyles.btn}
+                  disabled={busyId === current.id}
+                  onPress={() => void fixZeroAmount(current)}
+                >
+                  <Text style={hqStyles.btnText}>Corrigir valor</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={hqStyles.btnGhost}
+                  disabled={busyId === current.id}
+                  onPress={() => void cancelRow(current)}
+                >
+                  <Text style={hqStyles.btnGhostText}>Cancelar</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : (
+            <>
+              <TouchableOpacity
+                style={[hqStyles.btn, { paddingVertical: 16 }]}
+                onPress={() => void copyPixPack(current)}
+              >
+                <Text style={[hqStyles.btnText, { fontSize: 16 }]}>1. Copiar chave + valor</Text>
+              </TouchableOpacity>
+
+              <View style={[hqStyles.row, { gap: 8 }]}>
+                <TouchableOpacity
+                  style={[hqStyles.btnGhost, { flex: 1 }]}
+                  onPress={() => void copyText('Chave', current.pixKey)}
+                >
+                  <Text style={hqStyles.btnGhostText} numberOfLines={1}>
+                    Só chave
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[hqStyles.btnGhost, { flex: 1 }]}
+                  onPress={() => void copyValorOnly(current)}
+                >
+                  <Text style={hqStyles.btnGhostText}>Só valor</Text>
+                </TouchableOpacity>
               </View>
 
-              <Text style={[hqStyles.kpiValue, { marginBottom: 4 }]}>{formatPrice(row.amount)}</Text>
-              <Text style={[hqStyles.lead, { fontWeight: '800', color: hq.text }]}>Código: {code}</Text>
-              <Text style={hqStyles.lead}>Pedido em {fmtDate(row.createdAt)}</Text>
+              <Text style={[hqStyles.lead, { textAlign: 'center' }]}>
+                2. Abra o Mercado Pago e envie o Pix
+              </Text>
 
-              {!isPending ? (
-                <View style={[hqStyles.okBox, { marginTop: 10 }]}>
-                  <Text style={hqStyles.okText}>
-                    JÁ PAGO em {fmtDate(row.paidAt)}
-                    {row.paidByName ? ` por ${row.paidByName}` : ''}
-                    {row.receipt ? ` · comprovante ${row.receipt}` : ''}. Não pague de novo.
+              {!confirming ? (
+                <TouchableOpacity
+                  style={[
+                    hqStyles.btn,
+                    {
+                      paddingVertical: 16,
+                      backgroundColor: hq.greenDark || hq.green,
+                      opacity: busyId === current.id ? 0.5 : 1,
+                    },
+                  ]}
+                  disabled={busyId === current.id}
+                  onPress={() => setConfirming(true)}
+                >
+                  <Text style={[hqStyles.btnText, { fontSize: 16 }]}>3. Já paguei — marcar</Text>
+                </TouchableOpacity>
+              ) : (
+                <View style={[hqStyles.cardQuiet, { padding: 14, gap: 10 }]}>
+                  <Text style={[hqStyles.lead, { fontWeight: '800', color: hq.text }]}>
+                    Confirma Pix de {formatPrice(current.amount)} pra {current.holderName}?
                   </Text>
-                </View>
-              ) : null}
-
-              {dupes.length > 0 ? (
-                <View style={[hqStyles.errBox, { marginTop: 10 }]}>
-                  <Text style={hqStyles.errText}>
-                    ATENÇÃO: este dono já recebeu {dupes.length} saque(s) pago(s) nas últimas 24h (
-                    {dupes.map((d) => `${codeOf(d.id)} ${formatPrice(d.amount)}`).join(', ')}). Confirme que
-                    este é outro pedido antes de enviar.
-                  </Text>
-                </View>
-              ) : null}
-
-              {isPending && !isActive ? (
-                <View style={[hqStyles.row, { marginTop: 12 }]}>
-                  <TouchableOpacity
-                    style={hqStyles.btnGhost}
-                    onPress={() => {
-                      resetConfirm();
-                      setOpenId(row.id);
-                    }}
-                  >
-                    <Text style={hqStyles.btnGhostText}>Abrir este saque</Text>
-                  </TouchableOpacity>
-                </View>
-              ) : null}
-
-              {isActive ? (
-                <View style={{ marginTop: 12, gap: 8 }}>
-                  <Text style={hqStyles.lead}>Titular: {row.holderName}</Text>
-                  <Text style={hqStyles.lead}>
-                    Chave ({row.pixKeyType}): {row.pixKey}
-                  </Text>
-                  <Text style={hqStyles.lead}>Doc: {row.document}</Text>
-
-                  <Text style={[hqStyles.lead, { fontWeight: '800', color: hq.text, marginTop: 6 }]}>
-                    Passo a passo
-                  </Text>
-                  <Text style={hqStyles.lead}>1. Copie a chave e o valor abaixo.</Text>
                   <View style={[hqStyles.row, { gap: 8 }]}>
-                    <TouchableOpacity style={hqStyles.btnGhost} onPress={() => void copyText('Chave Pix', row.pixKey)}>
-                      <Text style={hqStyles.btnGhostText}>Copiar chave</Text>
+                    <TouchableOpacity
+                      style={[hqStyles.btn, { flex: 1, opacity: busyId === current.id ? 0.5 : 1 }]}
+                      disabled={busyId === current.id}
+                      onPress={() => void markPaid(current)}
+                    >
+                      <Text style={hqStyles.btnText}>
+                        {busyId === current.id ? 'Salvando…' : 'Sim, marcar pago'}
+                      </Text>
                     </TouchableOpacity>
                     <TouchableOpacity
                       style={hqStyles.btnGhost}
-                      onPress={() => void copyText('Valor', row.amount.toFixed(2))}
+                      onPress={() => setConfirming(false)}
                     >
-                      <Text style={hqStyles.btnGhostText}>Copiar valor</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={hqStyles.btnGhost}
-                      onPress={() => void copyText('Descrição', description)}
-                    >
-                      <Text style={hqStyles.btnGhostText}>Copiar descrição ({description})</Text>
+                      <Text style={hqStyles.btnGhostText}>Voltar</Text>
                     </TouchableOpacity>
                   </View>
-                  <Text style={hqStyles.lead}>
-                    2. No app do Mercado Pago, mande o Pix e cole a descrição (assim o extrato mostra o código {code}
-                    ).
-                  </Text>
-                  <Text style={hqStyles.lead}>
-                    3. Volte aqui e toque em "Já enviei o Pix". Antes de enviar, confira no extrato do MP se não existe um
-                    Pix com o código {code}.
-                  </Text>
-
-                  {!isConfirming ? (
-                    <View style={[hqStyles.row, { marginTop: 6 }]}>
-                      <TouchableOpacity
-                        style={hqStyles.btn}
-                        onPress={() => {
-                          setConfirmId(row.id);
-                          setReceipt('');
-                          setChecked(false);
-                        }}
-                      >
-                        <Text style={hqStyles.btnText}>Já enviei o Pix</Text>
-                      </TouchableOpacity>
-                    </View>
-                  ) : (
-                    <View style={[hqStyles.cardQuiet, { padding: 12, gap: 8 }]}>
-                      <Text style={[hqStyles.lead, { fontWeight: '800', color: hq.text }]}>
-                        Confirmar: {formatPrice(row.amount)} para {row.holderName} · código {code}
-                      </Text>
-                      <Text style={hqStyles.lead}>ID/comprovante do Pix no MP (opcional, mas evita duplicar):</Text>
-                      <TextInput
-                        style={hqStyles.input}
-                        value={receipt}
-                        onChangeText={setReceipt}
-                        placeholder="Cole o ID da transação do MP"
-                        placeholderTextColor={hq.muted}
-                        autoCapitalize="none"
-                      />
-                      <TouchableOpacity onPress={() => setChecked((c) => !c)} style={{ flexDirection: 'row', gap: 8 }}>
-                        <Text style={{ color: hq.text, fontSize: 18 }}>{checked ? '☑' : '☐'}</Text>
-                        <Text style={[hqStyles.lead, { flex: 1 }]}>
-                          Conferi o extrato do MP: o Pix de {formatPrice(row.amount)} foi enviado UMA vez só.
-                        </Text>
-                      </TouchableOpacity>
-                      <View style={[hqStyles.row, { gap: 8 }]}>
-                        <TouchableOpacity
-                          style={[hqStyles.btn, { opacity: checked && busyId !== row.id ? 1 : 0.4 }]}
-                          disabled={!checked || busyId === row.id}
-                          onPress={() => void markPaid(row)}
-                        >
-                          <Text style={hqStyles.btnText}>{busyId === row.id ? 'Salvando…' : 'Confirmar e marcar PAGO'}</Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity style={hqStyles.btnGhost} onPress={resetConfirm}>
-                          <Text style={hqStyles.btnGhostText}>Voltar</Text>
-                        </TouchableOpacity>
-                      </View>
-                    </View>
-                  )}
                 </View>
-              ) : null}
-            </View>
-          );
-        })
+              )}
+
+              <TouchableOpacity onPress={() => void cancelRow(current)}>
+                <Text style={[hqStyles.lead, { textAlign: 'center', color: hq.muted }]}>
+                  Cancelar este saque
+                </Text>
+              </TouchableOpacity>
+            </>
+          )}
+        </View>
       )}
 
-      <Text style={[hqStyles.lead, { marginTop: 16 }]}>
-        Fluxo: carteira do app → Pedir saque (1 por dia) → aparece aqui → você manda o Pix no MP com a descrição PECAJA
-        + código → marca PAGO. O saldo já foi debitado da carteira no pedido, então o app nunca libera dinheiro que a
-        pessoa não tem.
-      </Text>
+      {pending.length > 1 ? (
+        <View style={{ marginTop: 20, gap: 8 }}>
+          <Text style={hqStyles.h2}>Próximos na fila</Text>
+          {pending
+            .filter((r) => r.id !== current?.id)
+            .map((row) => (
+              <TouchableOpacity
+                key={row.id}
+                style={[hqStyles.cardQuiet, { padding: 12 }]}
+                onPress={() => {
+                  setPickedId(row.id);
+                  setConfirming(false);
+                }}
+              >
+                <View style={[hqStyles.row, { justifyContent: 'space-between' }]}>
+                  <Text style={{ color: hq.text, fontWeight: '700' }}>
+                    {row.displayName || row.holderName}
+                  </Text>
+                  <Text style={{ color: hq.text, fontWeight: '800' }}>
+                    {formatPrice(row.amount)}
+                  </Text>
+                </View>
+                <Text style={hqStyles.lead}>{fmtShort(row.createdAt)}</Text>
+              </TouchableOpacity>
+            ))}
+        </View>
+      ) : null}
+
+      <TouchableOpacity
+        style={{ marginTop: 24, marginBottom: 8 }}
+        onPress={() => setShowPaid((v) => !v)}
+      >
+        <Text style={[hqStyles.lead, { fontWeight: '700', color: hq.text }]}>
+          {showPaid ? '▾' : '▸'} Já pagos ({paid.length})
+        </Text>
+      </TouchableOpacity>
+      {showPaid
+        ? paid.map((row) => (
+            <View key={row.id} style={[hqStyles.cardQuiet, { padding: 12, marginBottom: 8 }]}>
+              <View style={[hqStyles.row, { justifyContent: 'space-between' }]}>
+                <Text style={{ color: hq.text, fontWeight: '600' }}>
+                  {row.displayName || row.holderName}
+                </Text>
+                <Text style={{ color: hq.green, fontWeight: '800' }}>
+                  {formatPrice(row.amount)}
+                </Text>
+              </View>
+              <Text style={hqStyles.lead}>Pago {fmtShort(row.paidAt)}</Text>
+            </View>
+          ))
+        : null}
     </ScrollView>
   );
 }

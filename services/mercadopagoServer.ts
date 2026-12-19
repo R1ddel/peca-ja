@@ -58,8 +58,48 @@ export async function mpFetch(
     ...(initHeaders || {}),
   };
 
-  const res = await fetch(url, { ...rest, headers });
-  const text = await res.text();
+  let res: Response | null = null;
+  let text = '';
+  let lastNetErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 18_000);
+      try {
+        res = await fetch(url, { ...rest, headers, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      text = await res.text();
+      // Retry só em falha de infraestrutura MP (não em 4xx de negócio).
+      if (res.status === 502 || res.status === 503 || res.status === 429) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 320 * (attempt + 1)));
+          continue;
+        }
+      }
+      break;
+    } catch (err) {
+      lastNetErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 320 * (attempt + 1)));
+        continue;
+      }
+      const net: any = new Error(
+        err instanceof Error ? err.message : 'Falha de rede com Mercado Pago'
+      );
+      net.code = 'MP_NETWORK';
+      net.cause = err;
+      throw net;
+    }
+  }
+  if (!res) {
+    const net: any = new Error(
+      lastNetErr instanceof Error ? lastNetErr.message : 'Falha de rede com Mercado Pago'
+    );
+    net.code = 'MP_NETWORK';
+    throw net;
+  }
   let body: any = null;
   try {
     body = text ? JSON.parse(text) : null;
@@ -403,23 +443,48 @@ export function buildSplit(
   opts?: {
     deliveryFeeOverride?: number;
     discount?: number;
+    merchantDiscount?: number;
+    platformDiscount?: number;
     merchantAbsorbsDelivery?: number;
     itemUnits?: number;
     platformFeeOverride?: number;
     purpose?: 'order' | 'subscription';
   }
 ): PaymentSplit {
-  const deliveryFee =
-    typeof opts?.deliveryFeeOverride === 'number'
-      ? Math.max(0, opts.deliveryFeeOverride)
-      : resolveDeliveryFee(businessDeliveryFee);
-  const discount = Math.max(0, opts?.discount ?? 0);
+  const overrideRaw = opts?.deliveryFeeOverride as unknown;
+  const overrideNum =
+    overrideRaw == null || overrideRaw === ''
+      ? NaN
+      : typeof overrideRaw === 'number'
+        ? overrideRaw
+        : Number(overrideRaw);
+  const deliveryFee = Number.isFinite(overrideNum)
+    ? Math.max(0, overrideNum)
+    : resolveDeliveryFee(businessDeliveryFee);
+  const legacyDiscount = Math.max(0, opts?.discount ?? 0);
+  const merchantDiscount = Math.max(
+    0,
+    opts?.merchantDiscount ??
+      (opts?.platformDiscount != null
+        ? Math.max(0, legacyDiscount - Math.max(0, opts.platformDiscount))
+        : legacyDiscount)
+  );
+  const platformDiscount = Math.max(
+    0,
+    opts?.platformDiscount ?? Math.max(0, legacyDiscount - merchantDiscount)
+  );
+  const customerDiscount = merchantDiscount + platformDiscount;
   const merchantAbsorbsDelivery = Math.max(0, opts?.merchantAbsorbsDelivery ?? 0);
   const platformFee =
     typeof opts?.platformFeeOverride === 'number'
       ? Math.max(0, opts.platformFeeOverride)
       : resolvePlatformFee(opts?.itemUnits ?? 1);
-  const customerTotal = resolveCustomerTotal(subtotal, deliveryFee, discount, platformFee);
+  const customerTotal = resolveCustomerTotal(
+    subtotal,
+    deliveryFee,
+    customerDiscount,
+    platformFee
+  );
 
   if (opts?.purpose === 'subscription') {
     return {
@@ -436,7 +501,8 @@ export function buildSplit(
   const merchantAmount = Math.max(
     0,
     Math.round(
-      (resolveEstablishmentAmount(subtotal, discount) - merchantAbsorbsDelivery) * 100
+      (resolveEstablishmentAmount(subtotal, merchantDiscount) - merchantAbsorbsDelivery) *
+        100
     ) / 100
   );
 

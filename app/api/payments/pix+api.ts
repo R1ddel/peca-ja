@@ -33,6 +33,8 @@ type Body = {
   businessDeliveryFee?: number | null;
   deliveryFeeOverride?: number;
   discount?: number;
+  merchantDiscount?: number;
+  platformDiscount?: number;
   merchantAbsorbsDelivery?: number;
   itemUnits?: number;
   merchantRecipientId?: string;
@@ -75,6 +77,8 @@ export async function POST(request: Request) {
     const split = buildSplit(subtotal, body.businessDeliveryFee, {
       deliveryFeeOverride: body.deliveryFeeOverride,
       discount: body.discount,
+      merchantDiscount: body.merchantDiscount,
+      platformDiscount: body.platformDiscount,
       merchantAbsorbsDelivery: body.merchantAbsorbsDelivery,
       itemUnits: body.itemUnits,
       purpose: isSubscription ? 'subscription' : 'order',
@@ -139,12 +143,12 @@ export async function POST(request: Request) {
         chargeAmount * 100
       )}`;
 
-      let mpId: string;
-      let status: ReturnType<typeof mapMpStatusToPix>;
-      let copyPaste: string;
-      let qrCodeUrl: string;
-      let expiresAt: string;
-      let createdAt: string;
+      let mpId = '';
+      let status: ReturnType<typeof mapMpStatusToPix> = 'awaiting_payment';
+      let copyPaste = '';
+      let qrCodeUrl = '';
+      let expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+      let createdAt = new Date().toISOString();
       let paidAt: string | undefined;
       let api: 'orders' | 'payments' = 'payments';
 
@@ -217,6 +221,17 @@ export async function POST(request: Request) {
           payment.status === 'approved'
             ? payment.date_approved || new Date().toISOString()
             : undefined;
+      }
+
+      if (!mpId || !copyPaste) {
+        return Response.json(
+          {
+            ok: false,
+            code: 'GATEWAY',
+            message: 'Mercado Pago não retornou o QR Code Pix da assinatura.',
+          },
+          { status: 502 }
+        );
       }
 
       try {
@@ -336,7 +351,8 @@ export async function POST(request: Request) {
               ? `data:image/png;base64,${created.qrCodeBase64}`
               : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(created.copyPaste)}`,
             amount: chargeAmount,
-            split: { ...split, customerTotal: chargeAmount },
+            // Split real (inclui frete GPS); amount pode diferir só em modo teste.
+            split,
             settlement: settlementPublic,
             expiresAt: created.expiresAt,
             createdAt: created.createdAt,
@@ -405,7 +421,8 @@ export async function POST(request: Request) {
         ? `data:image/png;base64,${tx.qr_code_base64}`
         : `https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=12&data=${encodeURIComponent(copyPaste)}`,
       amount: chargeAmount,
-      split: { ...split, customerTotal: chargeAmount },
+      // Split real (inclui frete GPS); amount pode diferir só em modo teste.
+      split,
       settlement: settlementPublic,
       expiresAt,
       createdAt: payment.date_created || new Date().toISOString(),

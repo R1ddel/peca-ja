@@ -87,15 +87,15 @@ export function isDemoCityAllowed(): boolean {
 function envDemoId(): DemoLocationId | null {
   if (!isDemoCityAllowed()) return null;
   const raw = (process.env.EXPO_PUBLIC_DEMO_LOCATION || '').trim().toLowerCase();
+  // off / vazio: nunca força cidade (GPS real). Catálogo demo não sobrescreve coords.
   if (!raw || raw === '0' || raw === 'off' || raw === 'false') {
-    // Catálogo de teste 29 lojas → Mucugê por padrão (evita home vazia no hosting).
-    return isTestCatalog29Active() ? 'mucuge' : null;
+    return null;
   }
   if (raw === 'capao' || raw === 'vale-do-capao' || raw === 'vale_do_capao') {
     return 'vale-do-capao';
   }
   if (raw === 'mucuge') return 'mucuge';
-  return isTestCatalog29Active() ? 'mucuge' : null;
+  return null;
 }
 
 function parseStoredId(raw: string): DemoLocationId | null {
@@ -137,23 +137,17 @@ export async function hydrateDemoLocation(): Promise<DemoLocation | null> {
   try {
     const stored = await AsyncStorage.getItem(STORAGE_KEY);
     if (stored === null) {
+      // Sem auto-Mucugê: GPS real até o usuário escolher cidade demo no UI.
       cachedId = envDemoId();
-      // Web / teste: sem GPS, catálogo demo evita home vazia.
-      if (
-        !cachedId &&
-        Platform.OS === 'web' &&
-        (isTestCatalog29Active() ||
-          (typeof __DEV__ !== 'undefined' && __DEV__))
-      ) {
-        cachedId = 'mucuge';
-        await AsyncStorage.setItem(STORAGE_KEY, 'mucuge');
-      }
     } else {
       cachedId = parseStoredId(stored);
-      // Pack de teste: não ficar preso em "off" / GPS vazio no hosting.
-      if (!cachedId && isTestCatalog29Active()) {
-        cachedId = envDemoId() || 'mucuge';
-        await AsyncStorage.setItem(STORAGE_KEY, String(cachedId));
+      // "mucuge" legado no storage: limpa se o env pediu off (produção / GPS real).
+      if (cachedId && !envDemoId() && !isTestCatalog29Active()) {
+        const envRaw = (process.env.EXPO_PUBLIC_DEMO_LOCATION || '').trim().toLowerCase();
+        if (!envRaw || envRaw === '0' || envRaw === 'off' || envRaw === 'false') {
+          cachedId = null;
+          await AsyncStorage.setItem(STORAGE_KEY, 'off');
+        }
       }
     }
   } catch {

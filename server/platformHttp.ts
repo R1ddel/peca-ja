@@ -31,16 +31,26 @@ export async function handlePlatformRequest(request: Request): Promise<Response>
     return Response.json(result, { status });
   } catch (err: any) {
     console.error('[platform]', err?.message || err);
+    const msg = String(err?.message || err || '').toLowerCase();
+    const transient =
+      msg.includes('timeout') ||
+      msg.includes('econnreset') ||
+      msg.includes('fetch failed') ||
+      msg.includes('503') ||
+      msg.includes('502') ||
+      msg.includes('too many connections');
     return Response.json(
       {
         ok: false,
-        code: 'SERVER',
-        message:
-          process.env.NODE_ENV === 'production'
-            ? 'Erro interno da plataforma.'
+        code: transient ? 'UNAVAILABLE' : 'SERVER',
+        message: transient
+          ? 'Plataforma temporariamente indisponível. Tente de novo em instantes.'
+          : process.env.NODE_ENV === 'production'
+            ? 'Erro interno da plataforma. Já registramos.'
             : err?.message || 'Erro interno da plataforma.',
+        retryAfter: transient ? 3 : undefined,
       },
-      { status: 500 }
+      { status: transient ? 503 : 500 }
     );
   }
 }

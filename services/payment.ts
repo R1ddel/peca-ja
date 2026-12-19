@@ -54,8 +54,12 @@ export type CreatePixChargeInput = {
   businessDeliveryFee?: number | null;
   /** Frete já calculado (ex.: GPS ou frete grátis). Tem prioridade. */
   deliveryFeeOverride?: number;
-  /** Desconto de clube / cupom (R$). */
+  /** Desconto total no total do cliente (clube + cupom). */
   discount?: number;
+  /** Parte do desconto bancada pela loja (cupom). */
+  merchantDiscount?: number;
+  /** Parte do desconto de clube/plataforma (não reduz a loja). */
+  platformDiscount?: number;
   /** Frete bancado pela loja (frete grátis do comerciante). */
   merchantAbsorbsDelivery?: number;
   /** Unidades de item no pedido (taxa Peça Já = R$ 2 × unidades). */
@@ -290,16 +294,22 @@ export function calculateDeliveryPriceInReais(
 }
 
 /**
- * Split: cliente paga produtos + frete + taxa Peça Já.
- * Loja recebe o preço cadastrado (subtotal − desconto − absorção de frete).
- * Taxa NÃO sai do bolso do comerciante.
+ * Split: cliente paga produtos + frete + taxa Peça Já − descontos.
+ * Cupom da loja (`merchantDiscount`) reduz SÓ a parte da loja.
+ * Desconto de clube (`platformDiscount`) não reduz loja nem frete do entregador.
+ * Taxa Peça Já NÃO é reduzida por cupom.
  */
 export function calculatePaymentSplit(
   subtotal: number,
   businessDeliveryFee?: number | null,
   opts?: {
     deliveryFeeOverride?: number;
+    /** Total de desconto no total do cliente (legado). */
     discount?: number;
+    /** Desconto bancado pela loja (cupom/promo da loja). */
+    merchantDiscount?: number;
+    /** Desconto de clube / plataforma — não sai do bolso da loja. */
+    platformDiscount?: number;
     purpose?: 'order' | 'subscription';
     /**
      * Frete bancado pela loja (frete grátis do comerciante).
@@ -310,17 +320,40 @@ export function calculatePaymentSplit(
     platformFeeOverride?: number;
   }
 ): PaymentSplit {
-  const deliveryFee =
-    typeof opts?.deliveryFeeOverride === 'number'
-      ? Math.max(0, opts.deliveryFeeOverride)
-      : resolveDeliveryFee(businessDeliveryFee);
-  const discount = Math.max(0, opts?.discount ?? 0);
+  const overrideRaw = opts?.deliveryFeeOverride as unknown;
+  const overrideNum =
+    overrideRaw == null || overrideRaw === ''
+      ? NaN
+      : typeof overrideRaw === 'number'
+        ? overrideRaw
+        : Number(overrideRaw);
+  const deliveryFee = Number.isFinite(overrideNum)
+    ? Math.max(0, overrideNum)
+    : resolveDeliveryFee(businessDeliveryFee);
+  const legacyDiscount = Math.max(0, opts?.discount ?? 0);
+  const merchantDiscount = Math.max(
+    0,
+    opts?.merchantDiscount ??
+      (opts?.platformDiscount != null
+        ? Math.max(0, legacyDiscount - Math.max(0, opts.platformDiscount))
+        : legacyDiscount)
+  );
+  const platformDiscount = Math.max(
+    0,
+    opts?.platformDiscount ?? Math.max(0, legacyDiscount - merchantDiscount)
+  );
+  const customerDiscount = merchantDiscount + platformDiscount;
   const merchantAbsorbsDelivery = Math.max(0, opts?.merchantAbsorbsDelivery ?? 0);
   const platformFee =
     typeof opts?.platformFeeOverride === 'number'
       ? Math.max(0, opts.platformFeeOverride)
       : resolvePlatformFee(opts?.itemUnits ?? 1);
-  const customerTotal = resolveCustomerTotal(subtotal, deliveryFee, discount, platformFee);
+  const customerTotal = resolveCustomerTotal(
+    subtotal,
+    deliveryFee,
+    customerDiscount,
+    platformFee
+  );
 
   if (opts?.purpose === 'subscription') {
     return {
@@ -334,12 +367,15 @@ export function calculatePaymentSplit(
     };
   }
 
+  // Loja: subtotal − cupom da loja − frete que ela absorve. Sem tocar taxa/plataforma.
   const merchantAmount = Math.max(
     0,
     Math.round(
-      (resolveEstablishmentAmount(subtotal, discount) - merchantAbsorbsDelivery) * 100
+      (resolveEstablishmentAmount(subtotal, merchantDiscount) - merchantAbsorbsDelivery) *
+        100
     ) / 100
   );
+  // Entregador: frete cheio (mesmo com frete grátis da loja).
   const driverAmount = Math.round((deliveryFee + merchantAbsorbsDelivery) * 100) / 100;
   const platformAmount = platformFee;
 
@@ -389,6 +425,8 @@ async function createMockPixCharge(input: CreatePixChargeInput): Promise<PixChar
   const split = calculatePaymentSplit(input.subtotal, input.businessDeliveryFee, {
     deliveryFeeOverride: input.deliveryFeeOverride,
     discount: input.discount,
+    merchantDiscount: input.merchantDiscount,
+    platformDiscount: input.platformDiscount,
     merchantAbsorbsDelivery: input.merchantAbsorbsDelivery,
     itemUnits: input.itemUnits,
   });
@@ -403,7 +441,8 @@ async function createMockPixCharge(input: CreatePixChargeInput): Promise<PixChar
     copyPaste,
     qrCodeUrl: qrImageUrl(copyPaste),
     amount: chargeAmount,
-    split: { ...split, customerTotal: chargeAmount },
+    // Mantém o split real (com frete) na UI — chargeAmount pode ser R$ 0,01 em teste.
+    split,
     settlement: {
       mode: 'collector_ledger',
       merchantPaidViaMp: false,

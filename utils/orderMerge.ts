@@ -141,6 +141,7 @@ export function clearedDriverAssignment(order: Order): Order {
     driverVehicle: null,
     offeredToDriverId: null,
     offerExpiresAt: null,
+    offerOpenAt: null,
     offerDeclinedBy: [],
     updatedAt: new Date().toISOString(),
   };

@@ -26,7 +26,6 @@ import {
   isJobAvailable,
   isKitchenReadyForPickup,
   driverEarningsOf,
-  statusLabelPt,
   driverPublicProfile,
 } from '@/utils/driverOps';
 import { usePublishDriverLocation } from '@/hooks/usePublishDriverLocation';
@@ -36,6 +35,12 @@ import { OrderPersonCard } from '@/components/OrderPersonCard';
 import { theme } from '@/constants/theme';
 import { useDeliveryTarget } from '@/hooks/useDeliveryTarget';
 import { deliveryTargetLabel } from '@/utils/deliveryTarget';
+import {
+  canMarkArrivedCustomer,
+  canMarkArrivedShop,
+  orderDisplayStatusLabel,
+} from '@/utils/orderArrival';
+import { canDriverClaimRide } from '@/utils/driverDispatch';
 
 const ACCENT = '#7C3AED';
 
@@ -47,7 +52,13 @@ function paramStr(v: string | string[] | undefined) {
 export default function DriverOrderDetailScreen() {
   const { user } = useAuth();
   const id = paramStr(useLocalSearchParams<{ id?: string }>().id);
-  const { getOrder, assignDriverToOrder, releaseDriverFromOrder } = useOrders();
+  const {
+    getOrder,
+    assignDriverToOrder,
+    releaseDriverFromOrder,
+    markDriverArrivedAtShop,
+    markDriverArrivedAtCustomer,
+  } = useOrders();
   const order = getOrder(id);
   const customerTarget = useDeliveryTarget(order ?? null);
 
@@ -61,6 +72,14 @@ export default function DriverOrderDetailScreen() {
   const [driverCity, setDriverCity] = useState<string | undefined>();
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(Date.now());
+
+  useFocusEffect(
+    useCallback(() => {
+      const tick = setInterval(() => setNowMs(Date.now()), 1000);
+      return () => clearInterval(tick);
+    }, [])
+  );
 
   useFocusEffect(
     useCallback(() => {
@@ -87,7 +106,7 @@ export default function DriverOrderDetailScreen() {
     [order, fleetId]
   );
 
-  const gpsStatus = usePublishDriverLocation(
+  const { status: gpsStatus, retry: retryGps } = usePublishDriverLocation(
     fleetId && applicationId
       ? {
           fleetId,
@@ -99,7 +118,11 @@ export default function DriverOrderDetailScreen() {
       : null,
     mine && !!order && order.status !== 'entregue' && order.status !== 'cancelado'
   );
-  const available = order ? isJobAvailable(order) : false;
+  const available =
+    !!order &&
+    !!fleetId &&
+    isJobAvailable(order) &&
+    canDriverClaimRide(order, fleetId, driverCity ?? '', nowMs).ok;
   const business = order ? getBusinessById(order.businessId) : null;
   const shopAddress =
     (business as { address?: string } | null)?.address ||
@@ -175,10 +198,15 @@ export default function DriverOrderDetailScreen() {
               ? gpsStatus
               : 'idle'
           }
+          onRetry={
+            mine && order.status !== 'entregue' && order.status !== 'cancelado'
+              ? retryGps
+              : undefined
+          }
         />
         <View style={styles.hero}>
           <Text style={styles.heroBiz}>{order.businessName}</Text>
-          <Text style={styles.heroStatus}>{statusLabelPt(order.status)}</Text>
+          <Text style={styles.heroStatus}>{orderDisplayStatusLabel(order)}</Text>
           <Text style={styles.heroPay}>{formatPrice(driverEarningsOf(order))} frete</Text>
           {order.status === 'entregue' ? (
             <View style={styles.heroCodeBox}>
@@ -304,6 +332,34 @@ export default function DriverOrderDetailScreen() {
           ) : null}
           {mine ? (
             <>
+              {canMarkArrivedShop(order, fleetId) ? (
+                <Button
+                  title={busy ? 'Registrando…' : 'Cheguei na loja'}
+                  onPress={() => {
+                    if (!fleetId) return;
+                    setBusy(true);
+                    const res = markDriverArrivedAtShop(order.id, fleetId);
+                    setBusy(false);
+                    if (!res.ok) Alert.alert('Chegada', res.error);
+                  }}
+                  loading={busy}
+                  size="lg"
+                />
+              ) : null}
+              {canMarkArrivedCustomer(order, fleetId) ? (
+                <Button
+                  title={busy ? 'Registrando…' : 'Cheguei no cliente'}
+                  onPress={() => {
+                    if (!fleetId) return;
+                    setBusy(true);
+                    const res = markDriverArrivedAtCustomer(order.id, fleetId);
+                    setBusy(false);
+                    if (!res.ok) Alert.alert('Chegada', res.error);
+                  }}
+                  loading={busy}
+                  size="lg"
+                />
+              ) : null}
               <Button
                 title="Abrir chat"
                 variant="outline"

@@ -134,6 +134,9 @@ export default function MerchantPromosScreen() {
               )}
               <Text style={styles.meta}>
                 {item.redemptionCount} uso{item.redemptionCount === 1 ? '' : 's'}
+                {item.maxRedemptions != null ? ` / ${item.maxRedemptions}` : ''}
+                {' · '}
+                {item.maxPerCustomer ?? 1}/cliente
               </Text>
             </View>
             <View style={styles.cardActions}>

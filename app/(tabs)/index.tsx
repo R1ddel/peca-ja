@@ -41,6 +41,8 @@ import { MERCHANT_PLANS, TOP_MERCHANT_PLAN } from '@/constants/plans';
 import { useAuth } from '@/context/AuthContext';
 import { useOrders } from '@/context/OrdersContext';
 import { getApproxLocationLabel, getUserPlaceDetails } from '@/services/permissions';
+import { ActivateGpsButton } from '@/components/ActivateGpsButton';
+import { requestLocationAccess } from '@/utils/requestLocationAccess';
 import {
   CustomerChatAlert,
   listCustomerChatAlerts,
@@ -100,6 +102,9 @@ export default function HomeScreen() {
   const [draftFilters, setDraftFilters] = useState<HomeFilterState>(defaultHomeFilters);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [gpsLabel, setGpsLabel] = useState<string | null>(null);
+  const [gpsNeedsActivate, setGpsNeedsActivate] = useState(false);
+  const [gpsBusy, setGpsBusy] = useState(false);
+  const [gpsMessage, setGpsMessage] = useState<string | null>(null);
   const [userCoords, setUserCoords] = useState<{
     latitude: number;
     longitude: number;
@@ -150,13 +155,46 @@ export default function HomeScreen() {
       if (place) {
         setGpsLabel(getSimulatedCityLabel(place.city));
         setUserCoords({ latitude: place.latitude, longitude: place.longitude });
+        setGpsNeedsActivate(false);
+        setGpsMessage(null);
         return;
       }
       const label = await getApproxLocationLabel();
-      if (label) setGpsLabel(getSimulatedCityLabel(label));
-      else if (demoCity) setGpsLabel(demoCity);
+      if (label) {
+        setGpsLabel(getSimulatedCityLabel(label));
+        setGpsNeedsActivate(false);
+        setGpsMessage(null);
+      } else if (demoCity) {
+        setGpsLabel(demoCity);
+        setGpsNeedsActivate(false);
+      } else {
+        setGpsNeedsActivate(true);
+      }
     } catch {
       if (demoCity) setGpsLabel(demoCity);
+      else setGpsNeedsActivate(true);
+    }
+  }
+
+  async function activateCustomerGps() {
+    setGpsBusy(true);
+    try {
+      const access = await requestLocationAccess();
+      if (!access.ok || !access.coords) {
+        setGpsNeedsActivate(true);
+        setGpsMessage(access.message);
+        return;
+      }
+      setUserCoords({
+        latitude: access.coords.latitude,
+        longitude: access.coords.longitude,
+      });
+      setGpsNeedsActivate(false);
+      setGpsMessage(null);
+      await refreshLocationChip();
+      await refreshCatalog();
+    } finally {
+      setGpsBusy(false);
     }
   }
 
@@ -363,7 +401,11 @@ export default function HomeScreen() {
         style={[styles.heroLocationBtn, isMobile && styles.heroLocationBtnMobile]}
         activeOpacity={0.85}
         onPress={() => {
-          refreshLocationChip();
+          if (gpsNeedsActivate || !gpsLabel) {
+            void activateCustomerGps();
+            return;
+          }
+          void refreshLocationChip();
           router.push('/permissions' as any);
         }}
       >
@@ -373,6 +415,19 @@ export default function HomeScreen() {
         </Text>
         <Ionicons name="chevron-down" size={14} color="rgba(255,255,255,0.8)" />
       </TouchableOpacity>
+      {gpsNeedsActivate || (!gpsLabel && !demoCity) ? (
+        <View style={{ paddingHorizontal: 16, marginTop: 8 }}>
+          <ActivateGpsButton
+            onActivate={activateCustomerGps}
+            busy={gpsBusy}
+            message={
+              gpsMessage ||
+              'Ative o GPS para ver comércios perto de você e o frete certo.'
+            }
+            compact
+          />
+        </View>
+      ) : null}
 
       <View style={[styles.heroSearchRow, isMobile && styles.heroSearchRowMobile]}>
         <View style={styles.heroSearchBar}>

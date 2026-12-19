@@ -63,6 +63,8 @@ export type DispatchPatch = {
   orderId: string;
   offeredToDriverId: string | null;
   offerExpiresAt: string | null;
+  /** null limpa a fase aberta; string marca a corrida aberta para a cidade. */
+  offerOpenAt?: string | null;
 };
 
 function sameLocalDay(iso: string, now = new Date()): boolean {
@@ -77,6 +79,51 @@ function sameLocalDay(iso: string, now = new Date()): boolean {
 export function isOfferActive(order: Order, nowMs = Date.now()): boolean {
   if (!order.offeredToDriverId || !order.offerExpiresAt) return false;
   return +new Date(order.offerExpiresAt) > nowMs;
+}
+
+function exclusiveWindowEnded(order: Order, nowMs: number): boolean {
+  return !!order.offerExpiresAt && +new Date(order.offerExpiresAt) <= nowMs;
+}
+
+/** Fase 2: corrida aberta para os motoboys da cidade, depois da oferta exclusiva. */
+export function isBroadcastOffer(order: Order, nowMs = Date.now()): boolean {
+  return (
+    (!!order.offerOpenAt || exclusiveWindowEnded(order, nowMs)) &&
+    !isOfferActive(order, nowMs) &&
+    isKitchenReadyForPickup(order) &&
+    isOrderUnassignedForDispatch(order)
+  );
+}
+
+export function canDriverClaimRide(
+  order: Order,
+  fleetId: string,
+  driverCity?: string | null,
+  nowMs = Date.now()
+): { ok: true } | { ok: false; error: string } {
+  if (order.driverId && order.driverId === fleetId) return { ok: true };
+  if (order.driverId && !isMockFleetDriverId(order.driverId) && order.driverId !== fleetId) {
+    return { ok: false, error: 'Outro entregador já aceitou esta corrida.' };
+  }
+  if (isOfferActive(order, nowMs)) {
+    if (order.offeredToDriverId !== fleetId) {
+      return {
+        ok: false,
+        error: 'Esta corrida está em oferta exclusiva para outro motoboy.',
+      };
+    }
+    return { ok: true };
+  }
+  if (isBroadcastOffer(order, nowMs)) {
+    if (driverCity !== undefined && !driverCanTakeCity(driverCity, order.city)) {
+      return { ok: false, error: 'Esta corrida é de outra cidade.' };
+    }
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error: 'Esta oferta não é mais sua ou expirou. Aguarde a próxima.',
+  };
 }
 
 export function isOrderUnassignedForDispatch(order: Order): boolean {
@@ -125,8 +172,9 @@ export function driverHasOpenOffer(
 }
 
 /**
- * Atribui ofertas exclusivas. Vários pedidos → vários motoboys em paralelo.
- * Um motoboy só recebe 1 oferta (e só se não tiver corrida ativa).
+ * Fase 1: oferta exclusiva de 45s para o primeiro motoboy escolhido.
+ * Fase 2: se essa oferta expirar sem aceite, a corrida abre para a cidade.
+ * Oferta de suporte ainda ativa (prazo maior) permanece exclusiva.
  */
 export function computeFairDispatchPatchesSync(
   orders: Order[],
@@ -141,13 +189,16 @@ export function computeFairDispatchPatchesSync(
     return a.lastOfferAt - b.lastOfferAt;
   });
   const patches: DispatchPatch[] = [];
+  const openAt = new Date(nowMs).toISOString();
 
   for (const o of queue) {
+    if (isOfferActive(o, nowMs) || o.offerOpenAt) continue;
     if (o.offeredToDriverId && o.offerExpiresAt && !isOfferActive(o, nowMs)) {
       patches.push({
         orderId: o.id,
         offeredToDriverId: null,
         offerExpiresAt: null,
+        offerOpenAt: openAt,
       });
     }
   }
@@ -186,6 +237,7 @@ export function computeFairDispatchPatchesSync(
 
   for (const job of queue) {
     if (assignedOrder.has(job.id)) continue;
+    if (job.offerOpenAt) continue;
 
     const expiresOk = isOfferActive(job, nowMs);
     if (expiresOk && job.offeredToDriverId) {
@@ -208,6 +260,7 @@ export function computeFairDispatchPatchesSync(
       orderId: job.id,
       offeredToDriverId: pick.fleetId,
       offerExpiresAt: expiresAt,
+      offerOpenAt: null,
     });
     offeredFleet.add(pick.fleetId);
     offeredFleetIds.push(pick.fleetId);
@@ -227,9 +280,11 @@ export function applyDispatchPatches(
   return orders.map((o) => {
     const p = byId.get(o.id);
     if (!p) return o;
+    const nextOpen = p.offerOpenAt === undefined ? o.offerOpenAt ?? null : p.offerOpenAt;
     if (
       (o.offeredToDriverId ?? null) === p.offeredToDriverId &&
-      (o.offerExpiresAt ?? null) === p.offerExpiresAt
+      (o.offerExpiresAt ?? null) === p.offerExpiresAt &&
+      (o.offerOpenAt ?? null) === nextOpen
     ) {
       return o;
     }
@@ -237,6 +292,7 @@ export function applyDispatchPatches(
       ...o,
       offeredToDriverId: p.offeredToDriverId,
       offerExpiresAt: p.offerExpiresAt,
+      offerOpenAt: nextOpen,
       updatedAt: nowIso,
     };
   });
@@ -271,5 +327,19 @@ export function offerSecondsLeft(order: Order, nowMs = Date.now()): number {
 }
 
 export function queueWaitingCount(orders: Order[], nowMs = Date.now()): number {
-  return listDispatchQueue(orders).filter((o) => !isOfferActive(o, nowMs)).length;
+  return listDispatchQueue(orders).filter(
+    (o) => !isOfferActive(o, nowMs) && !isBroadcastOffer(o, nowMs)
+  ).length;
+}
+
+export function listBroadcastJobs(
+  orders: Order[],
+  driverCity?: string | null,
+  nowMs = Date.now()
+): Order[] {
+  return listDispatchQueue(orders).filter(
+    (o) =>
+      isBroadcastOffer(o, nowMs) &&
+      (driverCity === undefined || driverCanTakeCity(driverCity, o.city))
+  );
 }

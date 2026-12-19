@@ -108,6 +108,21 @@ export function resetRateLimitBucketsForTests() {
   buckets.clear();
 }
 
+/** Limpa buckets em memória (redeploy / suporte). */
+export function clearRateLimitBuckets() {
+  buckets.clear();
+}
+
+/** Remove bloqueio de login de um e-mail (e opcionalmente o IP). */
+export function clearLoginRateLimits(email?: string, ip?: string) {
+  if (email) {
+    buckets.delete(`keyed:login-mail:${email.trim().toLowerCase()}`);
+  }
+  if (ip) {
+    buckets.delete(`${ip}:login`);
+  }
+}
+
 /** Lockout progressivo após PIN errado (admin). */
 export function registerPinFailure(req: http.IncomingMessage): number {
   const id = `${clientIp(req)}:admin-pin`;

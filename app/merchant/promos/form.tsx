@@ -45,6 +45,7 @@ export default function MerchantPromoFormScreen() {
   const [code, setCode] = useState('');
   const [active, setActive] = useState(true);
   const [maxRedemptions, setMaxRedemptions] = useState('');
+  const [maxPerCustomer, setMaxPerCustomer] = useState('1');
   const [saving, setSaving] = useState(false);
   const [editId, setEditId] = useState<string | null>(promoId ?? null);
 
@@ -78,6 +79,9 @@ export default function MerchantPromoFormScreen() {
         setMaxRedemptions(
           p.maxRedemptions != null ? String(p.maxRedemptions) : ''
         );
+        setMaxPerCustomer(
+          p.maxPerCustomer != null ? String(p.maxPerCustomer) : '1'
+        );
       })();
     }, [user?.email, promoId])
   );
@@ -109,6 +113,9 @@ export default function MerchantPromoFormScreen() {
     const maxUses = maxRedemptions.trim()
       ? Number(maxRedemptions.replace(',', '.'))
       : null;
+    const perCustomerRaw = maxPerCustomer.trim()
+      ? Number(maxPerCustomer.replace(',', '.'))
+      : 1;
 
     if (!Number.isFinite(min) || min < 0) {
       Alert.alert('Pedido mínimo', 'Informe um valor válido.');
@@ -124,6 +131,10 @@ export default function MerchantPromoFormScreen() {
     }
     if (useCode && !normalizePromoCode(code)) {
       Alert.alert('Cupom', 'Informe o código do cupom (ex.: PIZZA10).');
+      return;
+    }
+    if (!Number.isFinite(perCustomerRaw) || perCustomerRaw < 1) {
+      Alert.alert('Cupons por cliente', 'Informe um número inteiro de pelo menos 1.');
       return;
     }
 
@@ -147,6 +158,7 @@ export default function MerchantPromoFormScreen() {
           maxUses != null && Number.isFinite(maxUses) && maxUses > 0
             ? Math.floor(maxUses)
             : null,
+        maxPerCustomer: Math.floor(perCustomerRaw),
       });
       Alert.alert(
         'Salvo',
@@ -267,7 +279,23 @@ export default function MerchantPromoFormScreen() {
           </>
         )}
 
-        <Text style={styles.label}>Limite de usos (opcional)</Text>
+        <Text style={styles.label}>Cupons por cliente</Text>
+        <Text style={styles.fieldHint}>
+          Quantas vezes o mesmo cliente pode usar este cupom (ex.: 1 ou 2).
+        </Text>
+        <TextInput
+          style={styles.input}
+          value={maxPerCustomer}
+          onChangeText={setMaxPerCustomer}
+          keyboardType="number-pad"
+          placeholder="1"
+          placeholderTextColor={theme.colors.textMuted}
+        />
+
+        <Text style={styles.label}>Limite total da loja (opcional)</Text>
+        <Text style={styles.fieldHint}>
+          Teto de usos somando todos os clientes. Vazio = ilimitado.
+        </Text>
         <TextInput
           style={styles.input}
           value={maxRedemptions}
@@ -315,6 +343,12 @@ const styles = StyleSheet.create({
     color: theme.colors.text,
     marginBottom: 6,
     marginTop: 14,
+  },
+  fieldHint: {
+    fontSize: 12,
+    color: theme.colors.textMuted,
+    marginBottom: 6,
+    marginTop: -2,
   },
   input: {
     backgroundColor: theme.colors.white,

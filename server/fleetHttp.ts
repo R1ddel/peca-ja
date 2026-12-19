@@ -461,13 +461,26 @@ export async function handleFleetPost(request: Request) {
     );
   } catch (err: any) {
     console.error('[fleet]', err?.message || err);
+    const msg = String(err?.message || err || '').toLowerCase();
+    const transient =
+      msg.includes('timeout') ||
+      msg.includes('econnreset') ||
+      msg.includes('fetch failed') ||
+      msg.includes('503') ||
+      msg.includes('502') ||
+      msg.includes('too many connections');
     return json(
       {
         ok: false,
-        code: 'SERVER',
-        message: process.env.NODE_ENV === 'production' ? 'Erro na frota.' : err?.message || 'Erro na frota.',
+        code: transient ? 'UNAVAILABLE' : 'SERVER',
+        message: transient
+          ? 'Frota temporariamente indisponível. Tente de novo em instantes.'
+          : process.env.NODE_ENV === 'production'
+            ? 'Erro na frota. Já registramos.'
+            : err?.message || 'Erro na frota.',
+        retryAfter: transient ? 3 : undefined,
       },
-      500
+      transient ? 503 : 500
     );
   }
 }

@@ -1,8 +1,13 @@
 /**
- * Mapa web estável (tiles + pin), visual simples tipo Waze.
- * Não usa iframe nem Leaflet — não cai no ERR_BLOCKED_BY_CSP.
+ * Mapa web embutido: tiles OSM + polyline contínua azul (rota OSRM).
+ * Sem iframe / sem Google key — CSP-safe, zero billing, entregador/cliente no app.
+ *
+ * OBRIGATÓRIO na web: <svg>/<path> DOM nativo via createElement.
+ * NÃO usar react-native-svg aqui — no Expo web ele falha em silêncio e a rota
+ * some ou “volta” o visual pontilhado se alguém reativar o desenho antigo.
+ * NÃO desenhar rota com Views rotacionadas + dots nos vértices.
  */
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, createElement } from 'react';
 import {
   View,
   Text,
@@ -10,6 +15,7 @@ import {
   StyleSheet,
   LayoutChangeEvent,
   TouchableOpacity,
+  Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { theme } from '@/constants/theme';
@@ -21,6 +27,7 @@ import {
   latLngToPixel,
   tilesForView,
 } from '@/utils/webMapTiles';
+import { buildRoutePathLayers } from '@/utils/webRoutePath';
 
 export type WebMapMarker = MapLatLng & {
   id: string;
@@ -77,12 +84,96 @@ function TileImage({
   );
 }
 
+type Px = { x: number; y: number };
+
+/**
+ * Overlay da rota: SOMENTE SVG DOM nativo.
+ * WebTileMap é o mapa web — no nativo a rota usa MapView/Polyline, não este overlay.
+ */
+function ContinuousRouteOverlay({
+  width,
+  height,
+  past,
+  remaining,
+}: {
+  width: number;
+  height: number;
+  past: Px[];
+  remaining: Px[];
+}) {
+  // Fora da web: não redesenhar com Views/segmentos (evita regressão pontilhada).
+  if (Platform.OS !== 'web') return null;
+  if (past.length < 2 && remaining.length < 2) return null;
+
+  const layers = buildRoutePathLayers(past, remaining);
+  const kids: React.ReactNode[] = [];
+  if (layers.pastD) {
+    kids.push(
+      createElement('path', {
+        key: 'past',
+        d: layers.pastD,
+        stroke: '#9CA3AF',
+        strokeWidth: 5,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        fill: 'none',
+        opacity: 0.9,
+      })
+    );
+  }
+  if (layers.remainingBlueD) {
+    kids.push(
+      createElement('path', {
+        key: 'halo',
+        d: layers.remainingHaloD,
+        stroke: '#FFFFFF',
+        strokeWidth: 11,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        fill: 'none',
+        opacity: 0.95,
+      }),
+      createElement('path', {
+        key: 'blue',
+        d: layers.remainingBlueD,
+        stroke: '#2563EB',
+        strokeWidth: 6,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        fill: 'none',
+      })
+    );
+  }
+
+  return createElement(
+    'svg',
+    {
+      width,
+      height,
+      viewBox: `0 0 ${width} ${height}`,
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width,
+        height,
+        pointerEvents: 'none',
+        zIndex: 2,
+      },
+    },
+    kids
+  );
+}
+
 type Props = {
   center: MapLatLng;
   zoom?: number;
   height?: number;
   markers?: WebMapMarker[];
+  /** Trecho restante (azul). */
   route?: MapLatLng[];
+  /** Trecho já percorrido (cinza). */
+  routePast?: MapLatLng[];
   cityLabel?: string;
   subtitle?: string;
   showHud?: boolean;
@@ -96,6 +187,7 @@ export function WebTileMap({
   height = 200,
   markers = [],
   route = [],
+  routePast = [],
   cityLabel,
   subtitle,
   showHud = true,
@@ -122,6 +214,14 @@ export function WebTileMap({
     [route, center, zoom, size.width, size.height]
   );
 
+  const routePastPixels = useMemo(
+    () =>
+      routePast.map((p) =>
+        latLngToPixel(p, center, zoom, size.width, size.height)
+      ),
+    [routePast, center, zoom, size.width, size.height]
+  );
+
   const markerPixels = useMemo(
     () =>
       markers.map((m) => ({
@@ -132,8 +232,10 @@ export function WebTileMap({
   );
 
   const you = markers.find((m) => m.kind === 'you') || markers[0];
+  // Prefere o destino da fase atual (`dest`); só cai na loja se não houver.
   const dest =
-    markers.find((m) => m.kind === 'dest' || m.kind === 'shop') ||
+    markers.find((m) => m.kind === 'dest') ||
+    markers.find((m) => m.kind === 'shop') ||
     markers.find((m) => m.id !== you?.id);
   const meters =
     you && dest
@@ -149,51 +251,13 @@ export function WebTileMap({
           <TileImage key={t.key} tile={t} />
         ))}
 
-        {/* Rota traçada: segmentos + pontos (sem SVG / sem iframe) */}
-        {routePixels.slice(1).map((p, i) => {
-          const a = routePixels[i];
-          const dx = p.x - a.x;
-          const dy = p.y - a.y;
-          const len = Math.sqrt(dx * dx + dy * dy);
-          if (len < 1.5) return null;
-          const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
-          return (
-            <View
-              key={`seg-${i}`}
-              pointerEvents="none"
-              style={{
-                position: 'absolute',
-                left: (a.x + p.x) / 2 - len / 2,
-                top: (a.y + p.y) / 2 - 3,
-                width: len,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: '#7C3AED',
-                opacity: 0.92,
-                transform: [{ rotate: `${angle}deg` }],
-              }}
-            />
-          );
-        })}
-        {routePixels
-          .filter((_, i) => i % 3 === 0 || i === routePixels.length - 1)
-          .map((p, i) => (
-            <View
-              key={`route-dot-${i}`}
-              style={{
-                position: 'absolute',
-                left: p.x - 3,
-                top: p.y - 3,
-                width: 6,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: '#5B21B6',
-                borderWidth: 1,
-                borderColor: '#fff',
-              }}
-              pointerEvents="none"
-            />
-          ))}
+        {/* Progresso: passado cinza + restante azul contínuo (sem pontinhos) */}
+        <ContinuousRouteOverlay
+          width={size.width}
+          height={size.height}
+          past={routePastPixels}
+          remaining={routePixels}
+        />
 
         {markerPixels.map((m) => {
           const isYou = m.kind === 'you';
@@ -301,7 +365,11 @@ const styles = StyleSheet.create({
     backgroundColor: '#DCE8DF',
   },
   stage: {
-    ...StyleSheet.absoluteFillObject,
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
   },
   topHud: {
     position: 'absolute',

@@ -139,6 +139,10 @@ export function isUploadedOrAuthenticLogo(uri?: string | null): boolean {
   ) {
     return true;
   }
+  // Upload na API Peça Já (/media/…)
+  if (u.includes('/media/') && (u.startsWith('http://') || u.startsWith('https://'))) {
+    return true;
+  }
   if (Object.values(AUTHENTIC_BY_NAME).includes(uri)) return true;
   // Stock Unsplash / fotos de comida do seed não são logo
   if (isStockCommercePhoto(uri)) return false;

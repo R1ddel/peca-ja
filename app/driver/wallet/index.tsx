@@ -22,12 +22,18 @@ import {
   DriverWalletEntry,
   DRIVER_MIN_WITHDRAW,
   driverAvailableBalance,
+  driverPendingUserWithdrawTotal,
+  driverSpendableBalance,
   driverTotalEarned,
   driverTotalWithdrawn,
   driverWithdrawableBalance,
+  driverWithdrawalStatusLabel,
   syncDriverWalletFromOrders,
 } from '@/utils/driverWallet';
-import { executeDriverWithdraw } from '@/services/driverWithdraw';
+import {
+  executeDriverWithdraw,
+  syncDriverPendingWithdrawals,
+} from '@/services/driverWithdraw';
 import { requestDriverLedgerCredit } from '@/services/orderLedgerClient';
 import { platformLedgerList } from '@/services/platformClient';
 import { getPlatformToken } from '@/services/platformSession';
@@ -55,19 +61,23 @@ export default function DriverWalletScreen() {
     const id = driverFleetId(app);
     setDriverId(id);
     setAppId(app.id);
-    const w = await syncDriverWalletFromOrders(id, app.id, orders);
-    setWallet(w);
+    let w = await syncDriverWalletFromOrders(id, app.id, orders);
     const token = await getPlatformToken();
     const sameAccount =
       !!user?.email &&
       user.email.trim().toLowerCase() === app.email.trim().toLowerCase();
     setAccountMatches(sameAccount);
+    if (token) {
+      // Sempre tenta liquidar "em análise" se o HQ já marcou pago (mesmo se e-mail diverge).
+      w = await syncDriverPendingWithdrawals(id, w);
+    }
     if (token && user?.id && sameAccount) {
       // Backfill: entregas no extrato local que ainda não entraram no ledger da nuvem.
       const mine = orders.filter(
         (o) =>
           o.driverId === id &&
           o.status === 'entregue' &&
+          !!o.deliveryVerifiedAt &&
           Number(o.driverAmount ?? o.deliveryFee ?? 0) >= 0.01
       );
       for (const o of mine.slice(0, 8)) {
@@ -87,6 +97,7 @@ export default function DriverWalletScreen() {
     } else {
       setLedgerBalance(null);
     }
+    setWallet(w);
     setReady(true);
   }, [user?.email, user?.id, orders]);
 
@@ -105,9 +116,22 @@ export default function DriverWalletScreen() {
       );
       return;
     }
-    const bal = driverWithdrawableBalance(wallet, ledgerBalance);
+    const pending = driverPendingUserWithdrawTotal(wallet);
+    if (pending >= 0.01) {
+      Alert.alert(
+        'Saque em análise',
+        `${formatPrice(pending)} já está em análise. O saldo só some quando o Pix cair na sua chave.`
+      );
+      return;
+    }
+    const bal = driverSpendableBalance(wallet);
     if (bal < DRIVER_MIN_WITHDRAW) {
-      Alert.alert('Saque', `Mínimo ${formatPrice(DRIVER_MIN_WITHDRAW)}.`);
+      Alert.alert(
+        'Saque',
+        DRIVER_MIN_WITHDRAW > 0
+          ? `Mínimo ${formatPrice(DRIVER_MIN_WITHDRAW)}.`
+          : 'Sem saldo liberado pra sacar.'
+      );
       return;
     }
     if (!wallet.pixKey || !wallet.pixKeyType) {
@@ -144,7 +168,7 @@ export default function DriverWalletScreen() {
               setWallet(next);
               if (!api.ok) {
                 Alert.alert('Saque', api.message || 'Falha ao sacar.');
-              } else if (api.status === 'paid' || api.simulated) {
+              } else if (api.status === 'paid') {
                 Alert.alert(
                   'Pix enviado',
                   `${formatPrice(api.amount ?? bal)} liquidado para sua chave.`
@@ -156,8 +180,9 @@ export default function DriverWalletScreen() {
                 );
               } else {
                 Alert.alert(
-                  'Saque em processamento',
-                  'O Mercado Pago ainda está liquidando. O saldo no ledger já foi reservado; confira o extrato em instantes.'
+                  'Saque em análise',
+                  api.message ||
+                    'Recebemos seu pedido. O Pix ainda está sendo processado — no extrato fica como Em análise até cair na sua chave.'
                 );
               }
               void refresh();
@@ -184,10 +209,15 @@ export default function DriverWalletScreen() {
 
   const localBal = driverAvailableBalance(wallet);
   const bal = driverWithdrawableBalance(wallet, ledgerBalance);
+  const pendingWithdraw = driverPendingUserWithdrawTotal(wallet);
+  const spendable = driverSpendableBalance(wallet);
   const earned = driverTotalEarned(wallet);
   const withdrawn = driverTotalWithdrawn(wallet);
   const cloudBehind =
-    ledgerBalance != null && Number.isFinite(ledgerBalance) && ledgerBalance + 0.009 < localBal;
+    ledgerBalance != null &&
+    Number.isFinite(ledgerBalance) &&
+    ledgerBalance + 0.009 < localBal &&
+    pendingWithdraw < 0.01;
 
   return (
     <MobileShell style={styles.screen}>
@@ -199,9 +229,14 @@ export default function DriverWalletScreen() {
         ListHeaderComponent={
           <View>
             <View style={styles.hero}>
-              <Text style={styles.heroLbl}>Disponível para saque</Text>
+              <Text style={styles.heroLbl}>Saldo na carteira</Text>
               <Text style={styles.heroVal}>{formatPrice(bal)}</Text>
-              {ledgerBalance != null ? (
+              {pendingWithdraw >= 0.01 ? (
+                <Text style={[styles.heroStat, { marginTop: 8 }]}>
+                  {formatPrice(pendingWithdraw)} em análise — some daqui só quando o Pix cair
+                </Text>
+              ) : null}
+              {ledgerBalance != null && pendingWithdraw < 0.01 ? (
                 <Text style={styles.heroStat}>Ledger nuvem {formatPrice(ledgerBalance)}</Text>
               ) : null}
               <View style={styles.heroStats}>
@@ -211,16 +246,17 @@ export default function DriverWalletScreen() {
               {cloudBehind ? (
                 <Text style={[styles.heroStat, { marginTop: 8 }]}>
                   Extrato local {formatPrice(localBal)}. A nuvem ainda não espelhou o frete — o
-                  disponível usa o saldo deste aparelho.
+                  saldo usa este aparelho.
                 </Text>
               ) : null}
             </View>
 
             <View style={styles.rowBtns}>
               <Button
-                title="Sacar"
+                title={pendingWithdraw >= 0.01 ? 'Em análise' : 'Sacar'}
                 onPress={() => void withdrawAll()}
                 loading={busy}
+                disabled={busy || (pendingWithdraw < 0.01 && spendable < DRIVER_MIN_WITHDRAW)}
                 style={{ flex: 1 }}
               />
               <Button
@@ -254,19 +290,48 @@ export default function DriverWalletScreen() {
 }
 
 function EntryRow({ entry }: { entry: DriverWalletEntry }) {
-  const sign =
-    entry.type === 'credit' ? '+' : entry.type === 'withdrawal' && entry.status === 'failed' ? '' : '−';
+  const withdrawStatus: DriverWalletEntry['status'] =
+    entry.type === 'withdrawal'
+      ? entry.status ||
+        (/^Saque Pix/i.test(entry.description || '') ? 'pending' : entry.status)
+      : entry.status;
+  const isPendingWithdraw = entry.type === 'withdrawal' && withdrawStatus === 'pending';
+  const isFailedWithdraw = entry.type === 'withdrawal' && withdrawStatus === 'failed';
+  const sign = entry.type === 'credit' ? '+' : isFailedWithdraw ? '' : '−';
   const color =
     entry.type === 'credit'
       ? '#059669'
-      : entry.type === 'withdrawal' && entry.status === 'failed'
+      : isFailedWithdraw
         ? theme.colors.textMuted
-        : '#DC2626';
+        : isPendingWithdraw
+          ? '#D97706'
+          : '#DC2626';
+  const title = isPendingWithdraw ? 'Saque Pix em análise' : entry.description;
+  const statusLabel =
+    entry.type === 'withdrawal' ? driverWithdrawalStatusLabel(withdrawStatus) : '';
   return (
-    <View style={styles.entry}>
+    <View
+      style={[
+        styles.entry,
+        isPendingWithdraw && { borderColor: '#FBBF24', backgroundColor: '#FFFBEB' },
+      ]}
+    >
       <View style={{ flex: 1 }}>
-        <Text style={styles.entryTitle}>{entry.description}</Text>
+        <Text style={styles.entryTitle}>{title}</Text>
         <Text style={styles.entryMeta}>{formatOrderTime(entry.createdAt)}</Text>
+        {statusLabel ? (
+          <Text
+            style={[
+              styles.entryStatus,
+              withdrawStatus === 'paid' && { color: '#059669' },
+              withdrawStatus === 'failed' && { color: '#DC2626' },
+              withdrawStatus === 'pending' && { color: '#D97706' },
+            ]}
+          >
+            {statusLabel}
+            {isPendingWithdraw ? ' · saldo ainda na carteira' : ''}
+          </Text>
+        ) : null}
       </View>
       <Text style={[styles.entryAmt, { color }]}>
         {sign}
@@ -307,5 +372,6 @@ const styles = StyleSheet.create({
   },
   entryTitle: { fontWeight: '600', color: theme.colors.text, fontSize: 13 },
   entryMeta: { fontSize: 11, color: theme.colors.textMuted, marginTop: 2 },
+  entryStatus: { fontSize: 11, fontWeight: '700', marginTop: 4, color: theme.colors.textMuted },
   entryAmt: { fontWeight: '800', fontSize: 14 },
 });

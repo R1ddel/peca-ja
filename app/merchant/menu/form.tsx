@@ -283,12 +283,28 @@ export default function MerchantMenuFormScreen() {
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
       quality: 0.8,
+      base64: true,
       // allowsEditing trava o retorno em vários Android/Expo Go
       allowsEditing: false,
     });
-    if (!result.canceled && result.assets[0]?.uri) {
-      setImage(result.assets[0].uri);
+    if (result.canceled || !result.assets[0]?.uri) return;
+    const asset = result.assets[0];
+    try {
+      const { uploadShopImage } = await import('@/services/mediaUpload');
+      const uploaded = await uploadShopImage(asset.uri, {
+        kind: 'menu',
+        shopId: appId || undefined,
+        base64: asset.base64,
+        mimeType: asset.mimeType || undefined,
+      });
+      if (!uploaded.ok) {
+        Alert.alert('Foto', uploaded.error);
+        return;
+      }
+      setImage(uploaded.url);
       setOwnPhoto(true);
+    } catch (e: any) {
+      Alert.alert('Foto', e?.message || 'Não foi possível enviar a imagem.');
     }
   }
 

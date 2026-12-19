@@ -4,8 +4,12 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Order } from '@/types';
+import { alertMerchantCouponDiscountCredit } from '@/services/merchantAlerts';
 
 const KEY = '@pecaja_merchant_wallet_v1';
+const ACTIVE_BIZ_KEY = '@pecaja_merchant_wallet_active_biz';
+const LEDGER_META_KEY = '@pecaja_merchant_wallet_ledger_meta';
+const DISPLAY_BALANCE_KEY = '@pecaja_merchant_wallet_display_balance';
 
 import {
   MERCHANT_MAX_WITHDRAWS_PER_DAY,
@@ -86,19 +90,142 @@ export type MerchantWallet = {
   updatedAt: string;
 };
 
+/** Cache em memória — leitura síncrona pra Pix/saldo na 1ª paint. */
+let walletCache: MerchantWallet[] | null = null;
+let lastActiveBusinessId: string | null = null;
+const ledgerBalanceCache = new Map<string, number>();
+/** Último saldo exibido (R$) — frame zero sem esperar sync/nuvem. */
+const displayBalanceCache = new Map<string, number>();
+let metaHydrated = false;
+let warmInFlight: Promise<void> | null = null;
+
+function setCache(list: MerchantWallet[]) {
+  walletCache = list.map(normalizeWallet);
+  if (!lastActiveBusinessId && walletCache.length === 1) {
+    lastActiveBusinessId = walletCache[0].businessId;
+  }
+}
+
+function touchActiveBusiness(businessId: string, persist = false) {
+  if (!businessId) return;
+  const changed = lastActiveBusinessId !== businessId;
+  lastActiveBusinessId = businessId;
+  if (persist && changed) {
+    void AsyncStorage.setItem(ACTIVE_BIZ_KEY, businessId).catch(() => {});
+  }
+}
+
+function persistLedgerMeta() {
+  const obj: Record<string, number> = {};
+  ledgerBalanceCache.forEach((v, k) => {
+    obj[k] = v;
+  });
+  void AsyncStorage.setItem(LEDGER_META_KEY, JSON.stringify(obj)).catch(() => {});
+}
+
+async function hydrateWalletMeta() {
+  if (metaHydrated) return;
+  metaHydrated = true;
+  try {
+    const [active, ledgerRaw, displayRaw] = await Promise.all([
+      AsyncStorage.getItem(ACTIVE_BIZ_KEY),
+      AsyncStorage.getItem(LEDGER_META_KEY),
+      AsyncStorage.getItem(DISPLAY_BALANCE_KEY),
+    ]);
+    if (active) lastActiveBusinessId = active;
+    if (ledgerRaw) {
+      const parsed = JSON.parse(ledgerRaw) as Record<string, number>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'number' && Number.isFinite(v)) ledgerBalanceCache.set(k, v);
+        }
+      }
+    }
+    if (displayRaw) {
+      const parsed = JSON.parse(displayRaw) as Record<string, number>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            displayBalanceCache.set(k, Math.round(v * 100) / 100);
+          }
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function persistDisplayBalanceMeta() {
+  const obj: Record<string, number> = {};
+  displayBalanceCache.forEach((v, k) => {
+    obj[k] = v;
+  });
+  void AsyncStorage.setItem(DISPLAY_BALANCE_KEY, JSON.stringify(obj)).catch(() => {});
+}
+
 async function loadAll(): Promise<MerchantWallet[]> {
   try {
     const raw = await AsyncStorage.getItem(KEY);
-    if (!raw) return [];
+    if (!raw) {
+      setCache([]);
+      return [];
+    }
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map(normalizeWallet) : [];
+    const list = Array.isArray(parsed) ? parsed.map(normalizeWallet) : [];
+    setCache(list);
+    return list;
   } catch {
+    setCache([]);
     return [];
   }
 }
 
 async function saveAll(list: MerchantWallet[]) {
+  setCache(list);
   await AsyncStorage.setItem(KEY, JSON.stringify(list));
+}
+
+/** Snapshot síncrono da carteira (após qualquer load/save prévio). */
+export function peekMerchantWallet(businessId: string): MerchantWallet | null {
+  if (!walletCache || !businessId) return null;
+  touchActiveBusiness(businessId);
+  return walletCache.find((w) => w.businessId === businessId) ?? null;
+}
+
+/** Última carteira ativa no cache — seed síncrono do saldo na home. */
+export function peekActiveMerchantWallet(): MerchantWallet | null {
+  if (!walletCache?.length) return null;
+  if (lastActiveBusinessId) {
+    const hit = walletCache.find((w) => w.businessId === lastActiveBusinessId);
+    if (hit) return hit;
+  }
+  return walletCache[0] ?? null;
+}
+
+export function rememberMerchantLedgerBalance(
+  businessId: string,
+  balance: number | null | undefined
+) {
+  if (!businessId) return;
+  touchActiveBusiness(businessId, true);
+  if (balance == null || !Number.isFinite(balance)) {
+    // Não apaga cache em falha transitória da nuvem — só ignora.
+    return;
+  }
+  ledgerBalanceCache.set(businessId, Number(balance));
+  persistLedgerMeta();
+}
+
+export function peekMerchantLedgerBalance(businessId?: string | null): number | null {
+  const id = businessId || lastActiveBusinessId;
+  if (!id || !ledgerBalanceCache.has(id)) return null;
+  return ledgerBalanceCache.get(id) ?? null;
+}
+
+/** Cache já carregado? (evita flash de R$ 0 na 1ª paint). */
+export function isMerchantWalletCacheReady(): boolean {
+  return walletCache != null;
 }
 
 function round2(n: number) {
@@ -127,7 +254,33 @@ function normalizeWallet(w: MerchantWallet): MerchantWallet {
 
 export async function getWallet(businessId: string): Promise<MerchantWallet | null> {
   const all = await loadAll();
+  touchActiveBusiness(businessId, true);
   return all.find((w) => w.businessId === businessId) ?? null;
+}
+
+/**
+ * Aquecer cache em memória (+ meta de loja/ledger).
+ * Seguro chamar no layout do merchant antes de montar a tela de saldo.
+ */
+export async function warmMerchantWalletCache(businessId?: string | null): Promise<void> {
+  if (walletCache != null && metaHydrated && (!businessId || peekMerchantWallet(businessId))) {
+    if (businessId) touchActiveBusiness(businessId, true);
+    return;
+  }
+  if (warmInFlight) {
+    await warmInFlight;
+    if (businessId) touchActiveBusiness(businessId, true);
+    return;
+  }
+  warmInFlight = (async () => {
+    await Promise.all([loadAll(), hydrateWalletMeta()]);
+  })();
+  try {
+    await warmInFlight;
+  } finally {
+    warmInFlight = null;
+  }
+  if (businessId) touchActiveBusiness(businessId, true);
 }
 
 export async function ensureWallet(
@@ -135,6 +288,7 @@ export async function ensureWallet(
   applicationId: string
 ): Promise<MerchantWallet> {
   const all = await loadAll();
+  touchActiveBusiness(businessId, true);
   const found = all.find((w) => w.businessId === businessId);
   if (found) {
     if (found.applicationId !== applicationId) {
@@ -149,7 +303,21 @@ export async function ensureWallet(
   return created;
 }
 
-/** Saldo contábil (pode ficar negativo se só houve taxa em dinheiro). */
+function isUserRequestedMerchantWithdraw(e: {
+  id: string;
+  description?: string | null;
+  mpPayoutId?: string | null;
+  status?: WithdrawalStatus | null;
+}): boolean {
+  if (e.id.startsWith('wd_')) return true;
+  if (e.mpPayoutId) return true;
+  return /^Saque Pix/i.test(e.description || '');
+}
+
+/**
+ * Saldo contábil na tela: saque do lojista em análise NÃO desconta.
+ * Só some quando o HQ marca pago (status paid) — aí pode ficar negativo.
+ */
 export function walletSignedBalance(wallet: MerchantWallet | null | undefined): number {
   if (!wallet) return 0;
   let bal = 0;
@@ -157,16 +325,40 @@ export function walletSignedBalance(wallet: MerchantWallet | null | undefined): 
     if (e.type === 'credit' || e.type === 'cash_fee_recovery') bal += e.amount;
     else if (e.type === 'reversal') bal -= e.amount;
     else if (e.type === 'cash_fee') bal -= e.amount;
-    else if (e.type === 'withdrawal' && (e.status === 'pending' || e.status === 'paid')) {
+    else if (e.type === 'withdrawal' && e.status === 'paid') {
+      bal -= e.amount;
+    } else if (
+      e.type === 'withdrawal' &&
+      e.status === 'pending' &&
+      !isUserRequestedMerchantWithdraw(e)
+    ) {
       bal -= e.amount;
     }
   }
   return round2(bal);
 }
 
-/** Saldo disponível para saque imediato. */
+/** Total de saques do lojista ainda em análise (não sacar 2x). */
+export function merchantPendingUserWithdrawTotal(
+  wallet: MerchantWallet | null | undefined
+): number {
+  if (!wallet) return 0;
+  let s = 0;
+  for (const e of wallet.entries) {
+    if (
+      e.type === 'withdrawal' &&
+      e.status === 'pending' &&
+      isUserRequestedMerchantWithdraw(e)
+    ) {
+      s += e.amount;
+    }
+  }
+  return round2(s);
+}
+
+/** Saldo exibido (pode ser negativo após Pix pago sem crédito correspondente). */
 export function availableBalance(wallet: MerchantWallet | null | undefined): number {
-  return round2(Math.max(0, walletSignedBalance(wallet)));
+  return walletSignedBalance(wallet);
 }
 
 /**
@@ -178,11 +370,61 @@ export function withdrawableBalance(
   ledgerBalance?: number | null
 ): number {
   const local = availableBalance(wallet);
+  const pending = merchantPendingUserWithdrawTotal(wallet);
   // Ledger ~0: não zerar a UI se o aparelho já creditou a venda (mesmo caso do entregador).
   if (ledgerBalance == null || !Number.isFinite(ledgerBalance) || ledgerBalance < 0.01) {
     return local;
   }
+  // Ledger já descontou o saque em análise → nuvem ~0, mas a tela mantém o saldo.
+  if (pending >= 0.01 && ledgerBalance + pending + 0.009 >= Math.max(0, local)) {
+    return local;
+  }
   return round2(Math.min(local, ledgerBalance));
+}
+
+/** Grava o saldo que a UI mostrou — próxima abertura pinta no frame zero. */
+export function rememberMerchantDisplayBalance(
+  businessId: string,
+  amount: number
+) {
+  if (!businessId || !Number.isFinite(amount)) return;
+  touchActiveBusiness(businessId, true);
+  const next = round2(amount);
+  const prev = displayBalanceCache.get(businessId);
+  if (prev === next) return;
+  displayBalanceCache.set(businessId, next);
+  persistDisplayBalanceMeta();
+}
+
+/** Último saldo exibido (síncrono). Sem cache → calcula do wallet ou 0. */
+export function peekMerchantDisplayBalance(businessId?: string | null): number {
+  const id = businessId || lastActiveBusinessId;
+  if (id && displayBalanceCache.has(id)) return displayBalanceCache.get(id)!;
+  if (!id && displayBalanceCache.size === 1) {
+    return displayBalanceCache.values().next().value ?? 0;
+  }
+  const wallet = id ? peekMerchantWallet(id) : peekActiveMerchantWallet();
+  if (wallet) {
+    return withdrawableBalance(wallet, peekMerchantLedgerBalance(wallet.businessId));
+  }
+  return 0;
+}
+
+/**
+ * Saldo para a 1ª paint: prefere o último valor exibido se o wallet em memória
+ * ainda não tem lançamentos (sync de pedidos ainda não rodou).
+ */
+export function peekWithdrawableBalance(businessId?: string | null): number {
+  const id = businessId || lastActiveBusinessId;
+  const wallet = id ? peekMerchantWallet(id) : peekActiveMerchantWallet();
+  const live = withdrawableBalance(wallet, peekMerchantLedgerBalance(wallet?.businessId));
+  const remembered = id && displayBalanceCache.has(id) ? displayBalanceCache.get(id)! : null;
+  if (remembered != null && live < 0.01 && remembered >= 0.01) {
+    const emptyEntries = !wallet || (wallet.entries?.length ?? 0) === 0;
+    if (emptyEntries || walletCache == null) return remembered;
+  }
+  if (wallet != null || walletCache != null) return live;
+  return remembered ?? 0;
 }
 
 /** Dívida de taxa em dinheiro ainda não coberta por créditos / recovery. */
@@ -415,7 +657,8 @@ export async function settleMerchantWalletAfterGatewaySplit(
   const now = new Date().toISOString();
   const nextEntries = [...wallet.entries];
 
-  if (!hasOpenCredit(wallet, order.id)) {
+  const addedCredit = !hasOpenCredit(wallet, order.id);
+  if (addedCredit) {
     nextEntries.unshift({
       id: `cr_${order.id}`,
       businessId: order.businessId,
@@ -423,7 +666,7 @@ export async function settleMerchantWalletAfterGatewaySplit(
       amount,
       orderId: order.id,
       shopOrderNumber: order.shopOrderNumber,
-      description: `Pedido ${label} entregue`,
+      description: creditDescriptionForOrder(order, label),
       createdAt: now,
     });
   }
@@ -447,7 +690,38 @@ export async function settleMerchantWalletAfterGatewaySplit(
     updatedAt: now,
   };
   await saveAll(all.map((w) => (w.businessId === order.businessId ? next : w)));
+  if (addedCredit) {
+    void maybeNotifyMerchantCouponCredit(order, amount);
+  }
   return next;
+}
+
+function creditDescriptionForOrder(order: Order, label: string): string {
+  const discount = round2(order.merchantDiscount ?? 0);
+  const code = (order.couponCode || '').trim().toUpperCase();
+  if (discount > 0 && code) {
+    return `Pedido ${label} entregue (líquido do cupom ${code}: −R$ ${discount.toFixed(2).replace('.', ',')})`;
+  }
+  if (discount > 0) {
+    return `Pedido ${label} entregue (líquido da promoção: −R$ ${discount.toFixed(2).replace('.', ',')})`;
+  }
+  return `Pedido ${label} entregue`;
+}
+
+async function maybeNotifyMerchantCouponCredit(order: Order, creditedAmount: number) {
+  const discount = round2(order.merchantDiscount ?? 0);
+  if (discount < 0.01 && !order.couponCode && !order.merchantPromoId) return;
+  try {
+    await alertMerchantCouponDiscountCredit({
+      orderId: order.id,
+      shopOrderNumber: order.shopOrderNumber,
+      creditedAmount,
+      couponCode: order.couponCode,
+      discountValue: discount > 0 ? discount : 0,
+    });
+  } catch {
+    /* notificação não bloqueia crédito */
+  }
 }
 
 /**
@@ -491,7 +765,7 @@ export async function creditOrderToWallet(order: Order): Promise<MerchantWallet 
     amount,
     orderId: order.id,
     shopOrderNumber: order.shopOrderNumber,
-    description: `Pedido ${label} entregue`,
+    description: creditDescriptionForOrder(order, label),
     createdAt: new Date().toISOString(),
   };
   const next: MerchantWallet = {
@@ -500,6 +774,7 @@ export async function creditOrderToWallet(order: Order): Promise<MerchantWallet 
     updatedAt: new Date().toISOString(),
   };
   await saveAll(all.map((w) => (w.businessId === order.businessId ? next : w)));
+  void maybeNotifyMerchantCouponCredit(order, amount);
   return next;
 }
 
@@ -669,7 +944,8 @@ export type WithdrawCheck =
 
 export function canRequestWithdraw(
   wallet: MerchantWallet | null | undefined,
-  amount: number
+  amount: number,
+  opts?: { available?: number }
 ): WithdrawCheck {
   if (!wallet) return { ok: false, error: 'Carteira não encontrada.' };
   if (!wallet.pixKey || !wallet.pixKeyType) {
@@ -691,9 +967,18 @@ export function canRequestWithdraw(
       error: `Saque mínimo de R$ ${WALLET_MIN_WITHDRAW.toFixed(2).replace('.', ',')}.`,
     };
   }
-  const bal = availableBalance(wallet);
-  if (value > bal) {
-    return { ok: false, error: 'Saldo insuficiente.' };
+  // Teto da tela − saques já em análise (não sacar 2x o mesmo saldo).
+  const shown = round2(
+    opts?.available != null && Number.isFinite(opts.available)
+      ? opts.available
+      : availableBalance(wallet)
+  );
+  const bal = round2(Math.max(0, shown - merchantPendingUserWithdrawTotal(wallet)));
+  if (value > bal + 1e-9) {
+    return {
+      ok: false,
+      error: `Saldo insuficiente. Disponível: R$ ${bal.toFixed(2).replace('.', ',')}.`,
+    };
   }
   if (withdrawalsToday(wallet) >= WALLET_MAX_WITHDRAWS_PER_DAY) {
     return {

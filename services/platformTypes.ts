@@ -319,6 +319,13 @@ export type PlatformAction =
       ownerId: string;
     }
   | {
+      /** Saques manuais do titular logado (app sincroniza "em análise" → pago). */
+      action: 'my_withdrawals';
+      token: string;
+      ownerType?: 'driver' | 'merchant';
+      businessId?: string;
+    }
+  | {
       action: 'ledger_post';
       token: string;
       entry: Omit<LedgerEntry, 'id' | 'createdAt'> & { id?: string; createdAt?: string };
@@ -494,6 +501,19 @@ export type PlatformAction =
       id: string;
       note?: string;
       receipt?: string;
+    }
+  | {
+      action: 'admin_withdrawal_set_amount';
+      token: string;
+      id: string;
+      amount: number;
+      reason?: string;
+    }
+  | {
+      action: 'admin_withdrawal_cancel';
+      token: string;
+      id: string;
+      reason?: string;
     }
   | {
       action: 'admin_list_applications';

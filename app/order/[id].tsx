@@ -38,6 +38,7 @@ import { CancelReasonModal } from '@/components/CancelReasonModal';
 import { OrderPersonCard } from '@/components/OrderPersonCard';
 import { orderCancelBlockReason } from '@/utils/orderCancelWindow';
 import { customerCancelAlertMessage, customerRefundBanner } from '@/utils/orderRefund';
+import { orderBelongsToUser } from '@/utils/orderOwnership';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -49,7 +50,7 @@ export default function OrderTrackingScreen() {
   const { hasReviewedOrder, addReview } = useReviews();
   const [order, setOrder] = useState(() => {
     const current = getOrder(id ?? '');
-    if (current && user?.id && current.userId !== user.id) return undefined;
+    if (current && user?.id && !orderBelongsToUser(current, user)) return undefined;
     return current;
   });
   const [selectedLine, setSelectedLine] = useState<CartItem | null>(null);
@@ -70,7 +71,7 @@ export default function OrderTrackingScreen() {
   useEffect(() => {
     const interval = setInterval(() => {
       const updated = getOrder(id ?? '');
-      if (updated && user?.id && updated.userId !== user.id) {
+      if (updated && user?.id && !orderBelongsToUser(updated, user)) {
         setOrder(undefined);
         return;
       }
@@ -78,16 +79,16 @@ export default function OrderTrackingScreen() {
       setNowMs(Date.now());
     }, 2000);
     return () => clearInterval(interval);
-  }, [id, getOrder, user?.id]);
+  }, [id, getOrder, user]);
 
   useEffect(() => {
     const current = getOrder(id ?? '');
-    if (current && user?.id && current.userId !== user.id) {
+    if (current && user?.id && !orderBelongsToUser(current, user)) {
       setOrder(undefined);
       return;
     }
     setOrder(current);
-  }, [id, getOrder, user?.id]);
+  }, [id, getOrder, user]);
 
   useEffect(() => {
     if (order?.status === 'entregue' && !alreadyReviewed) {
@@ -333,20 +334,32 @@ export default function OrderTrackingScreen() {
             />
             <View style={styles.statusBannerText}>
               <Text style={[styles.statusTitle, { color: statusConfig.color }]}>
-                {order.status === 'preparando' && !order.pickupVerifiedAt
-                  ? 'Aguardando liberação da loja'
-                  : order.status === 'saiu_entrega' && !order.deliveryVerifiedAt
-                    ? 'A caminho — mostre seu código'
-                    : statusConfig.label}
+                {order.driverArrivedCustomerAt && !order.deliveryVerifiedAt
+                  ? 'Entregador chegou — mostre seu código'
+                  : order.driverArrivedShopAt &&
+                      order.status === 'preparando' &&
+                      !order.pickupVerifiedAt
+                    ? 'Entregador chegou na loja'
+                    : order.status === 'preparando' && !order.pickupVerifiedAt
+                      ? 'Aguardando liberação da loja'
+                      : order.status === 'saiu_entrega' && !order.deliveryVerifiedAt
+                        ? 'A caminho — mostre seu código'
+                        : statusConfig.label}
               </Text>
               <Text style={styles.statusSub}>
-                {order.status === 'preparando' && !order.pickupVerifiedAt
-                  ? 'A loja precisa confirmar o código do entregador antes de liberar a saída.'
-                  : order.status === 'saiu_entrega' && !order.deliveryVerifiedAt
-                    ? 'Na porta, informe o código abaixo ao motoboy'
-                    : order.status === 'confirmado'
-                      ? 'A loja recebeu seu pedido e vai começar o preparo.'
-                      : `Previsão de entrega: ${order.estimatedDelivery}`}
+                {order.driverArrivedCustomerAt && !order.deliveryVerifiedAt
+                  ? 'O motoboy está na sua porta. Informe o código abaixo.'
+                  : order.driverArrivedShopAt &&
+                      order.status === 'preparando' &&
+                      !order.pickupVerifiedAt
+                    ? 'O motoboy já está no comércio aguardando a liberação do pedido.'
+                    : order.status === 'preparando' && !order.pickupVerifiedAt
+                      ? 'A loja precisa confirmar o código do entregador antes de liberar a saída.'
+                      : order.status === 'saiu_entrega' && !order.deliveryVerifiedAt
+                        ? 'Na porta, informe o código abaixo ao motoboy'
+                        : order.status === 'confirmado'
+                          ? 'A loja recebeu seu pedido e vai começar o preparo.'
+                          : `Previsão de entrega: ${order.estimatedDelivery}`}
               </Text>
             </View>
           </View>
@@ -477,7 +490,7 @@ export default function OrderTrackingScreen() {
             </View>
           )}
 
-        {order.status !== 'cancelado' && (
+        {order.status !== 'cancelado' && order.status !== 'entregue' && (
           <View style={styles.chatSection}>
             <Text style={styles.cardTitle}>Quem está no pedido</Text>
             <Text style={styles.tapHint}>Perfis e conversas do entregador e da loja</Text>

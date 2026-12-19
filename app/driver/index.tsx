@@ -32,7 +32,6 @@ import {
   driverFleetId,
   getDriverOnline,
   setDriverOnline,
-  listAvailableJobs,
   listDriverActive,
   listDriverHistory,
   driverEarningsOf,
@@ -40,8 +39,8 @@ import {
   driverPublicProfile,
 } from '@/utils/driverOps';
 import {
-  driverCanTakeCity,
   getOfferForDriver,
+  listBroadcastJobs,
   offerSecondsLeft,
 } from '@/utils/driverDispatch';
 import { alertExclusiveOffer } from '@/utils/driverOfferAlert';
@@ -116,10 +115,17 @@ export default function DriverPanelScreen() {
 
   const fleetId = app ? driverFleetId(app) : null;
 
-  const jobs = useMemo(
-    () => listAvailableJobs(orders).filter((order) => driverCanTakeCity(app?.city, order.city)),
-    [orders, app?.city]
-  );
+  const jobs = useMemo(() => {
+    const open = listBroadcastJobs(orders, app?.city, nowMs);
+    const exclusive =
+      fleetId && app
+        ? getOfferForDriver(orders, fleetId, nowMs, app.city ?? '')
+        : null;
+    if (exclusive && !open.some((order) => order.id === exclusive.id)) {
+      return [exclusive, ...open];
+    }
+    return open;
+  }, [orders, app, fleetId, nowMs]);
   const active = useMemo(
     () => (fleetId ? listDriverActive(orders, fleetId) : []),
     [orders, fleetId]
@@ -129,7 +135,7 @@ export default function DriverPanelScreen() {
     [orders, fleetId]
   );
 
-  const gpsStatus = usePublishDriverLocation(
+  const { status: gpsStatus, retry: retryGps } = usePublishDriverLocation(
     app && fleetId
       ? {
           fleetId,
@@ -408,7 +414,7 @@ export default function DriverPanelScreen() {
 
   function declineHomeOffer() {
     if (!fleetId || !offer) return;
-    Alert.alert('Recusar oferta', 'Este pedido vai para outro motoboy.', [
+    Alert.alert('Recusar oferta', 'Esta corrida abre para os motoboys da cidade.', [
       { text: 'Voltar', style: 'cancel' },
       {
         text: 'Recusar',
@@ -664,7 +670,10 @@ export default function DriverPanelScreen() {
           </View>
         </View>
 
-        <DriverGpsBanner status={online ? gpsStatus : 'idle'} />
+        <DriverGpsBanner
+          status={online ? gpsStatus : 'idle'}
+          onRetry={online ? retryGps : undefined}
+        />
 
         <FleetStatusChip online={fleetOnline} persistence={fleetPersistence} />
 

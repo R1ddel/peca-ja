@@ -21,6 +21,7 @@ import {
   ChatPeer,
   chatFingerprint,
   ensureWelcomeMessages,
+  isOrderChatLive,
   loadChat,
   markCustomerThreadRead,
   resolveChatPeer,
@@ -127,15 +128,22 @@ export default function OrderChatScreen() {
     return () => clearInterval(tick);
   }, [orderId, peer, applyList]);
 
+  const chatLive = !!order && isOrderChatLive(order.status);
+
   async function handleSend() {
-    if (!orderId || !order || sending) return;
+    if (!orderId || !order || sending || !chatLive) return;
     const body = text.trim();
     if (!body) return;
 
     setSending(true);
     setText('');
     try {
-      const next = await sendCustomerMessage({ orderId, peer, text: body });
+      const next = await sendCustomerMessage({
+        orderId,
+        peer,
+        text: body,
+        orderStatus: order.status,
+      });
       applyList(next);
     } finally {
       setSending(false);
@@ -162,20 +170,19 @@ export default function OrderChatScreen() {
     );
   }
 
-  if (order.status === 'cancelado') {
-    return (
-      <View style={styles.screen}>
-        <BackHeader title={title} fallbackHref={`/order/${order.id}`} variant="brand" />
-        <View style={styles.empty}>
-          <Text style={styles.emptyText}>Chat indisponível para pedidos cancelados.</Text>
-        </View>
-      </View>
-    );
-  }
-
   return (
     <View style={styles.screen}>
       <BackHeader title={title} fallbackHref={`/order/${order.id}`} variant="brand" />
+      {!chatLive ? (
+        <View style={styles.closedBanner}>
+          <Ionicons name="lock-closed" size={16} color={theme.colors.textMuted} />
+          <Text style={styles.closedBannerText}>
+            {order.status === 'cancelado'
+              ? 'Pedido cancelado · chat encerrado'
+              : 'Pedido entregue · chat encerrado'}
+          </Text>
+        </View>
+      ) : null}
       <View style={styles.peerBanner}>
         <View
           style={[
@@ -289,31 +296,39 @@ export default function OrderChatScreen() {
           />
         )}
 
-        <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 10) }]}>
-          <TextInput
-            style={styles.input}
-            value={text}
-            onChangeText={setText}
-            placeholder={
-              peer === 'driver'
-                ? 'Escreva para o entregador...'
-                : 'Escreva para o comércio...'
-            }
-            placeholderTextColor={theme.colors.textMuted}
-            multiline
-            maxLength={500}
-            editable={!sending}
-          />
-          <TouchableOpacity
-            style={[styles.sendBtn, (!text.trim() || sending) && styles.sendBtnDisabled]}
-            onPress={() => void handleSend()}
-            disabled={!text.trim() || sending}
-            activeOpacity={0.85}
-            accessibilityLabel="Enviar mensagem"
-          >
-            <Ionicons name="send" size={18} color={theme.colors.white} />
-          </TouchableOpacity>
-        </View>
+        {chatLive ? (
+          <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+            <TextInput
+              style={styles.input}
+              value={text}
+              onChangeText={setText}
+              placeholder={
+                peer === 'driver'
+                  ? 'Escreva para o entregador...'
+                  : 'Escreva para o comércio...'
+              }
+              placeholderTextColor={theme.colors.textMuted}
+              multiline
+              maxLength={500}
+              editable={!sending}
+            />
+            <TouchableOpacity
+              style={[styles.sendBtn, (!text.trim() || sending) && styles.sendBtnDisabled]}
+              onPress={() => void handleSend()}
+              disabled={!text.trim() || sending}
+              activeOpacity={0.85}
+              accessibilityLabel="Enviar mensagem"
+            >
+              <Ionicons name="send" size={18} color={theme.colors.white} />
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <View style={[styles.composerClosed, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+            <Text style={styles.composerClosedText}>
+              Este chat encerrou com o pedido. Histórico só para consulta.
+            </Text>
+          </View>
+        )}
       </KeyboardAvoid>
     </View>
   );
@@ -332,6 +347,34 @@ const styles = StyleSheet.create({
   emptyText: {
     fontSize: theme.fontSize.md,
     color: theme.colors.textSecondary,
+    textAlign: 'center',
+  },
+  closedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: theme.spacing.md,
+    paddingVertical: 10,
+    backgroundColor: theme.colors.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: theme.colors.borderLight,
+  },
+  closedBannerText: {
+    flex: 1,
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.textMuted,
+    fontWeight: theme.fontWeight.semibold,
+  },
+  composerClosed: {
+    paddingHorizontal: theme.spacing.md,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.borderLight,
+    backgroundColor: theme.colors.surface,
+  },
+  composerClosedText: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.textMuted,
     textAlign: 'center',
   },
   peerBanner: {

@@ -11,7 +11,6 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import * as Location from 'expo-location';
 import * as Notifications from 'expo-notifications';
-import { getActiveDemoLocation } from '@/utils/demoLocation';
 
 export const PERMISSIONS_ONBOARDING_KEY = '@pecaja_permissions_onboarding_v1';
 
@@ -59,6 +58,18 @@ async function ensureAndroidChannel() {
     importance: Notifications.AndroidImportance.HIGH,
     vibrationPattern: [0, 250, 250, 250],
     lightColor: '#00A86B',
+  });
+  await Notifications.setNotificationChannelAsync('chat', {
+    name: 'Chat do pedido',
+    importance: Notifications.AndroidImportance.HIGH,
+    vibrationPattern: [0, 220, 90, 220],
+    lightColor: '#0F766E',
+  });
+  await Notifications.setNotificationChannelAsync('route', {
+    name: 'Rota do entregador',
+    importance: Notifications.AndroidImportance.DEFAULT,
+    vibrationPattern: [0, 180, 80, 180],
+    lightColor: '#2563EB',
   });
 }
 
@@ -122,10 +133,10 @@ export async function requestPermission(id: PermissionId): Promise<PermissionSta
       return mapStatus(res.status, res.granted);
     }
     if (id === 'location') {
-      const current = await Location.getForegroundPermissionsAsync();
-      if (current.granted) return 'granted';
-      const res = await Location.requestForegroundPermissionsAsync();
-      return mapStatus(res.status, res.granted);
+      // Web: navigator.geolocation (gesto do usuário). Nativo: expo-location.
+      const { requestLocationAccess } = await import('@/utils/requestLocationAccess');
+      const access = await requestLocationAccess();
+      return access.status;
     }
     if (id === 'camera') {
       const res = await ImagePicker.requestCameraPermissionsAsync();
@@ -173,15 +184,24 @@ export type UserCoords = {
   accuracy?: number | null;
 };
 
-/** Posição atual se a permissão estiver liberada (ou modo demo de cidade). */
+/**
+ * Posição atual — SEMPRE GPS real (web/nativo).
+ * Nunca usa demo Mucugê/Capão: cidade demo é só catálogo/UI, não coordenadas.
+ */
 export async function getCurrentCoords(): Promise<UserCoords | null> {
-  const demo = getActiveDemoLocation();
-  if (demo) {
-    return {
-      latitude: demo.latitude,
-      longitude: demo.longitude,
-      accuracy: 15,
-    };
+  // Preferir o mesmo pipeline do entregador (gesto + navigator no web).
+  try {
+    const { requestLocationAccess } = await import('@/utils/requestLocationAccess');
+    const access = await requestLocationAccess();
+    if (access.ok && access.coords) {
+      return {
+        latitude: access.coords.latitude,
+        longitude: access.coords.longitude,
+        accuracy: access.coords.accuracy ?? null,
+      };
+    }
+  } catch {
+    /* cai no expo-location abaixo */
   }
 
   const perm = await Location.getForegroundPermissionsAsync();
@@ -225,22 +245,10 @@ function pickCityOnly(p: Location.LocationGeocodedAddress | undefined): string {
 }
 
 /**
- * Lê GPS + reverse geocode.
- * Retorna apenas a cidade onde a pessoa está (sem bairro nem cidades vizinhas).
- * Modo demo: força cidade/coords (ex.: Vale do Capão).
+ * Lê GPS real + reverse geocode.
+ * Coordenadas nunca vêm do mock de cidade (Mucugê etc.).
  */
 export async function getUserPlaceDetails(): Promise<UserPlaceDetails | null> {
-  const demo = getActiveDemoLocation();
-  if (demo) {
-    return {
-      latitude: demo.latitude,
-      longitude: demo.longitude,
-      city: demo.city,
-      shortLabel: demo.city,
-      fullLabel: `${demo.city} · ${demo.tagline}`,
-    };
-  }
-
   const coords = await getCurrentCoords();
   if (!coords) return null;
 
@@ -364,6 +372,14 @@ export async function notifyOrderStatusNow(order: {
     saiu_entrega: {
       title: 'Saiu para entrega',
       body: `Seu pedido de ${name} está a caminho. Mostre seu código ao entregador.`,
+    },
+    chegou_loja: {
+      title: 'Entregador na loja',
+      body: `O motoboy chegou em ${name} para retirar seu pedido.`,
+    },
+    chegou_cliente: {
+      title: 'Entregador chegou',
+      body: `O motoboy está na sua porta. Mostre o código de entrega.`,
     },
     entregue: {
       title: 'Pedido entregue',

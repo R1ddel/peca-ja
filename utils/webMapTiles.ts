@@ -190,8 +190,9 @@ export function fitMapToPoints(
   const latSpan = Math.max(1e-5, (maxLat - minLat) * (1 + pad * 2));
   const lngSpan = Math.max(1e-5, (maxLng - minLng) * (1 + pad * 2));
 
+  // Zoom baixo (até 3) p/ rotas longas: GPS longe da loja/cliente (ex.: outro estado → Mucugê).
   let zoom = 17;
-  for (let z = 17; z >= 10; z--) {
+  for (let z = 17; z >= 3; z--) {
     const world = latLngToWorld(center.latitude, center.longitude, z);
     const top = latLngToWorld(center.latitude + latSpan / 2, center.longitude, z);
     const right = latLngToWorld(center.latitude, center.longitude + lngSpan / 2, z);

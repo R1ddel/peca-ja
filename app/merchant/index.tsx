@@ -38,6 +38,7 @@ import {
 import { listTodayPunches, StaffPunch } from '@/utils/merchantPunch';
 import { PunchLogBlock } from '@/components/PunchLogBlock';
 import { StaffAccessRequestsBlock } from '@/components/StaffAccessRequestsBlock';
+import { MerchantPendingOrdersBlock } from '@/components/MerchantPendingOrdersBlock';
 import { countMerchantUnread } from '@/services/orderChat';
 import { removeSeededMerchantContent } from '@/utils/seedPizzaMerchant';
 import { Order } from '@/types';
@@ -131,8 +132,11 @@ export default function MerchantHomeScreen() {
       }
       if (merchantApp && nextShop) {
         try {
-          const cleaned = await removeSeededMerchantContent(merchantApp.id);
-          if (cleaned) nextShop = cleaned;
+          const { isSeededMenuItem } = await import('@/utils/seedPizzaMerchant');
+          if ((nextShop.menu || []).some(isSeededMenuItem)) {
+            const cleaned = await removeSeededMerchantContent(merchantApp.id);
+            if (cleaned) nextShop = cleaned;
+          }
         } catch {
           /* limpeza opcional */
         }
@@ -188,6 +192,12 @@ export default function MerchantHomeScreen() {
       .filter((o) => KITCHEN_STATUSES.has(o.status))
       .sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt))
       .slice(0, 5);
+  }, [myOrders]);
+
+  const pendingOrders = useMemo(() => {
+    return myOrders
+      .filter((o) => o.status === 'pendente')
+      .sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt));
   }, [myOrders]);
 
   const activeRuns = useMemo(() => {
@@ -469,6 +479,13 @@ export default function MerchantHomeScreen() {
             <CustomerLiveMap order={activeRuns[0]} viewer="merchant" height={200} />
           </TouchableOpacity>
         ) : null}
+
+        <MerchantPendingOrdersBlock
+          orders={pendingOrders}
+          accent={ACCENT}
+          nowMs={nowMs}
+          onPressOrder={openOrder}
+        />
 
         <StaffAccessRequestsBlock
           requests={pendingRequests}
